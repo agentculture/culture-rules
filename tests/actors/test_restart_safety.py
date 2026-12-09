@@ -1,6 +1,6 @@
 """Adapters whose dedupe ledger is per-process must not claim cross-process idempotency (#8).
 
-ColleagueActor, MeshAgentActor and CodeRunner remember results only in memory, so after
+ColleagueActor and CodeRunner remember results only in memory, so after
 the engine dies mid-invoke a fresh process cannot deduplicate. They declare
 ``supports_idempotency_key = False``, which makes the executor refuse a resumed attempt
 whose outcome is unknown (``unsafe_retry``) instead of running the side effect again,
@@ -13,7 +13,7 @@ from dataclasses import replace
 
 import pytest
 
-from culture_rules.actors.agent import ColleagueActor, MeshAgentActor
+from culture_rules.actors.agent import ColleagueActor
 from culture_rules.actors.code import CodeRunner
 from culture_rules.engine.runs import Executor, step_state
 from culture_rules.model.common import RetryPolicy
@@ -53,10 +53,9 @@ def _runner(commands, started):
     "adapter",
     [
         ColleagueActor(repo="/r"),
-        MeshAgentActor(client=object()),
         CodeRunner({}, is_admin=lambda _i: False),
     ],
-    ids=["colleague", "mesh", "code"],
+    ids=["colleague", "code"],
 )
 def test_in_memory_ledgers_do_not_claim_cross_process_idempotency(adapter):
     assert adapter.supports_idempotency_key is False

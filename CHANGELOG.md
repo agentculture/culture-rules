@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/). This project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.48.0] - 2026-12-09
+
+### Removed
+
+- The unused mesh actor (`MeshAgentActor`, `load_agentirc_client`, the `AgentClient` protocol, `MeshReply`, `valid_mesh_nick`) and the `agent` extra that pulled in `agentirc-cli` only for it. No stored actor and no production factory used it; the bridge and colleague actors are unchanged. An install that named `culture-rules[agent]` must drop the extra (culture-agents issue 2, gate D4, decision F)
+
 ## [0.47.0] - 2026-11-16
 
 ### Added

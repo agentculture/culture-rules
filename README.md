@@ -113,7 +113,6 @@ else is an optional extra:
 | `culture-rules[events]` | `events-cli` | the durable events-cli trigger subscription |
 | `culture-rules[yaml]` | PyYAML | YAML export/import and repo-based agent actors |
 | `culture-rules[backup]` | boto3 | S3 backup and restore |
-| `culture-rules[agent]` | `agentirc-cli` | agent actors reached over the mesh |
 
 ```bash
 pip install 'culture-rules[server,store,mcp,events,yaml]'
@@ -246,8 +245,9 @@ records what was found and cites its scope entries:
   protocol are the precedent for a DB-based actor registry.
 - **s12, s13, s14:** the mesh knows spark, thor and orin but not spark2, and
   liveness is not enrolment, so machines are explicit enrolled records.
-- **s15:** `AgentClient` is the semver-tracked way to reach agent actors
-  over the mesh.
+- **s15:** the mesh client was the semver-tracked way to reach agent actors
+  over the mesh. The mesh actor that used it was removed, unused; agent
+  steps go through the bridge and colleague actors.
 - **s25:** cultureflare documents no origin-side validation of Access
   tokens, so validating them is this repo's job.
 

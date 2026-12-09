@@ -42,7 +42,6 @@ refused), ``human`` -> asks (:class:`~culture_rules.actors.human.HumanAdapter`, 
 an event emitter is configured). :meth:`ActorRouter.release` frees a LimitedActor slot for
 accepted work that finished later, marking the key done only when it completed; the
 deliver paths use the store-only :func:`culture_rules.node.completions.release_slot`.
-``MeshAgentActor`` (mesh replies, polled) is not among the production factories.
 Standard-library only.
 """
 
