@@ -1,4 +1,4 @@
-"""Agent actor adapter: one-shot colleague work and mesh tasks with correlation (t15)."""
+"""Agent actor adapter: one-shot colleague work (t15)."""
 
 from __future__ import annotations
 
@@ -11,13 +11,9 @@ import pytest
 from culture_rules.actors.agent import (
     AgentActorError,
     ColleagueActor,
-    MeshAgentActor,
-    MeshReply,
     parse_task_result,
-    valid_mesh_nick,
 )
 from culture_rules.engine.actorport import (
-    ACCEPTED,
     COMPLETED,
     FAILED,
     ActorPort,
@@ -60,7 +56,6 @@ class FakeRunner:
 
 def test_implements_actorport():
     assert isinstance(ColleagueActor(runner=FakeRunner()), ActorPort)
-    assert isinstance(MeshAgentActor(client=FakeClient()), ActorPort)
 
 
 def test_parse_task_result_ok_and_error():
@@ -171,123 +166,3 @@ def test_colleague_timeout_derived_from_deadline():
     )
     actor.invoke({"instruction": "x"}, "k", DEADLINE, context=ctx())
     assert runner.calls[0][1] == pytest.approx(60.0)
-
-
-# -- mesh ----------------------------------------------------------------------------
-
-
-class FakeClient:
-    def __init__(self):
-        self.sent = []
-        self.inbox: list[MeshReply] = []
-
-    def send(self, nick, text, correlation_id):
-        self.sent.append((nick, text, correlation_id))
-
-    def replies(self):
-        out, self.inbox = self.inbox, []
-        return out
-
-
-def test_valid_mesh_nick():
-    assert valid_mesh_nick("spark-daria")
-    assert not valid_mesh_nick("daria")
-    assert not valid_mesh_nick("spark daria")
-    assert not valid_mesh_nick("-x")
-
-
-def test_mesh_send_carries_correlation_id_and_returns_accepted():
-    client = FakeClient()
-    actor = MeshAgentActor(client=client)
-    res = actor.invoke(
-        {"instruction": "review PR 4"}, "key-1", DEADLINE, context=ctx(nick="spark-daria")
-    )
-    assert res.outcome == ACCEPTED
-    nick, text, corr = client.sent[0]
-    assert nick == "spark-daria"
-    assert "review PR 4" in text
-    assert corr
-    assert corr == actor.correlation_id("key-1")  # deterministic from the key
-
-
-def test_mesh_idempotent_resend_does_not_duplicate():
-    client = FakeClient()
-    actor = MeshAgentActor(client=client)
-    c = ctx(nick="spark-daria")
-    actor.invoke({"instruction": "x"}, "k", DEADLINE, context=c)
-    actor.invoke({"instruction": "x"}, "k", DEADLINE, context=c)
-    assert len(client.sent) == 1
-
-
-def test_mesh_rejects_bad_nick_non_retryable():
-    actor = MeshAgentActor(client=FakeClient())
-    res = actor.invoke({"instruction": "x"}, "k", DEADLINE, context=ctx(nick="nodash"))
-    assert res.outcome == FAILED
-    assert res.retryable is False
-    res = actor.invoke({"instruction": "x"}, "k", DEADLINE, context=ctx())
-    assert res.outcome == FAILED
-    assert res.retryable is False
-
-
-def test_mesh_reply_matched_by_correlation_id():
-    client = FakeClient()
-    actor = MeshAgentActor(client=client)
-    c = ctx(nick="spark-daria")
-    actor.invoke({"instruction": "a"}, "k1", DEADLINE, context=c)
-    actor.invoke({"instruction": "b"}, "k2", DEADLINE, context=c)
-    c2 = actor.correlation_id("k2")
-    client.inbox = [
-        MeshReply(correlation_id="unrelated", text="noise", sender="spark-daria"),
-        MeshReply(correlation_id=c2, text="B done", sender="spark-daria"),
-    ]
-    delivered = []
-    n = actor.poll(lambda key, result: delivered.append((key, result)))
-    assert n == 1
-    key, result = delivered[0]
-    assert key == "k2"
-    assert result.outcome == COMPLETED
-    assert result.output["reply"] == "B done"
-    assert result.output["sender"] == "spark-daria"
-    # k1 stays pending; a duplicate reply for k2 is not delivered twice
-    client.inbox = [MeshReply(correlation_id=c2, text="again", sender="spark-daria")]
-    assert actor.poll(lambda k, r: delivered.append((k, r))) == 0
-    assert actor.pending() == ["k1"]
-
-
-def test_mesh_failed_reply_and_late_resend_after_reply():
-    client = FakeClient()
-    actor = MeshAgentActor(client=client)
-    actor.invoke({"instruction": "a"}, "k", DEADLINE, context=ctx(nick="spark-daria"))
-    client.inbox = [
-        MeshReply(correlation_id=actor.correlation_id("k"), text="nope", sender="s-d", error=True)
-    ]
-    got = []
-    actor.poll(lambda k, r: got.append(r))
-    assert got[0].outcome == FAILED
-    assert "nope" in got[0].error
-    # a failure is not cached: a retry with the same key after the reply re-sends the task
-    res = actor.invoke({"instruction": "a"}, "k", DEADLINE, context=ctx(nick="spark-daria"))
-    assert res.outcome == ACCEPTED
-    assert len(client.sent) == 2
-
-
-def test_mesh_completed_reply_is_replayed_without_resend():
-    client = FakeClient()
-    actor = MeshAgentActor(client=client)
-    actor.invoke({"instruction": "a"}, "k", DEADLINE, context=ctx(nick="spark-daria"))
-    client.inbox = [MeshReply(correlation_id=actor.correlation_id("k"), text="done", sender="s-d")]
-    actor.poll(lambda k, r: None)
-    res = actor.invoke({"instruction": "a"}, "k", DEADLINE, context=ctx(nick="spark-daria"))
-    assert res.outcome == COMPLETED
-    assert res.output == {"reply": "done", "sender": "s-d"}  # the cached reply, not a new ask
-    assert len(client.sent) == 1
-    assert actor.pending() == []
-
-
-def test_real_client_is_lazy_optional():
-    from culture_rules.actors import agent
-
-    # importing the module must not import agentirc
-    assert "agentirc" not in agent.__dict__
-    with pytest.raises(AgentActorError):
-        agent.load_agentirc_client(importer=lambda name: (_ for _ in ()).throw(ImportError(name)))

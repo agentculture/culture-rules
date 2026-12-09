@@ -25,7 +25,7 @@ STALE = [
     "no rules engine",
     "visual editor with three tabs",
 ]
-EXTRAS = ["server", "store", "mcp", "events", "yaml", "backup", "agent"]
+EXTRAS = ["server", "store", "mcp", "events", "yaml", "backup"]
 
 
 def _read(rel: str) -> str:

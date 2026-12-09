@@ -47,8 +47,7 @@ A :class:`Node` on host ``H`` does, every cycle (:meth:`Node.run_once`):
    API recorded from a bridge's callback (:func:`~culture_rules.actors.agent.redeliver_bridge`;
    a result for an attempt the step has moved past is discarded). The run's
    compare-and-set keeps it exactly once when several nodes redeliver the same answer,
-   and the actor's limit slot is freed (:mod:`culture_rules.node.completions`). Mesh
-   replies are not polled: ``MeshAgentActor`` is not among the production adapters;
+   and the actor's limit slot is freed (:mod:`culture_rules.node.completions`);
 6. **drive** - ticks the :class:`~culture_rules.engine.runs.Executor` until idle; actors
    are reached through :class:`~culture_rules.node.actors.ActorRouter`; then **cancel** -
    asks each bridge this node can reach (an actor on this machine, or on none) to cancel

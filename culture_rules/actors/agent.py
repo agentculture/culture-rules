@@ -1,6 +1,6 @@
-"""Agent actor adapters: one-shot ``colleague work``, mesh tasks and async bridge sessions.
+"""Agent actor adapters: one-shot ``colleague work`` and async bridge sessions.
 
-Three :class:`~culture_rules.engine.actorport.ActorPort` implementations:
+Two :class:`~culture_rules.engine.actorport.ActorPort` implementations:
 
 :class:`ColleagueActor`
     Runs ``colleague work --repo <repo> --engine <engine> --model <model> --json -- <instruction>``
@@ -8,26 +8,15 @@ Three :class:`~culture_rules.engine.actorport.ActorPort` implementations:
     ``status == "ok"`` completes the step; ``status == "error"`` (or unparseable output)
     fails it. The runner is injectable so tests never start real work.
 
-:class:`MeshAgentActor`
-    Sends a task to a ``<machine>-<agent>`` mesh nick through an :class:`AgentClient`
-    and returns ``accepted``. The message carries a correlation id derived from the
-    idempotency key; :meth:`MeshAgentActor.poll` matches incoming replies to pending
-    tasks by that id and hands each completion to ``Executor.deliver``.
-
-Idempotency: the colleague and mesh adapters remember *completed* results per idempotency
+Idempotency: the colleague adapter remembers *completed* results per idempotency
 key for the life of the process, so an in-process re-ask of finished work replays it instead of
-repeating the side effect, and the mesh adapter never re-sends a task still pending. A
-failure is not remembered, so a retry after a definite failure runs the work again.
-Neither ledger survives a restart, and neither target deduplicates by key (``colleague
-work`` has no key; the mesh carries the correlation id but agents do not dedupe on it),
-so both declare ``supports_idempotency_key = False``. The executor then never re-invokes
-an attempt whose outcome is unknown (a resume after a crash, a lost acknowledgement, a
-timeout): it fails the step with ``unsafe_retry`` unless the step is declared idempotent.
-Claims alone do not guard that window: a claim only says which host may run the attempt.
-
-The real agentirc client (PyPI distribution ``agentirc-cli``, import name ``agentirc``;
-the unrelated PyPI project named ``agentirc`` is NOT it) lives behind the optional
-``agent`` extra and is imported lazily via :func:`load_agentirc_client`.
+repeating the side effect. A failure is not remembered, so a retry after a definite failure
+runs the work again. The ledger does not survive a restart, and ``colleague work`` has no
+key to deduplicate by, so the adapter declares ``supports_idempotency_key = False``. The
+executor then never re-invokes an attempt whose outcome is unknown (a resume after a crash,
+a lost acknowledgement, a timeout): it fails the step with ``unsafe_retry`` unless the step
+is declared idempotent. Claims alone do not guard that window: a claim only says which host
+may run the attempt.
 
 :class:`BridgeAgentActor`
     Dispatches a step to a cultureagent bridge (``POST /v1/invocations``) over plain HTTP
@@ -70,19 +59,16 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from importlib import import_module
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
 
 from culture_rules.engine.actorport import COMPLETED, InvocationContext, InvocationResult
 from culture_rules.store.port import DuplicateKeyError
 
 __all__ = [
     "AgentActorError",
-    "AgentClient",
     "BRIDGE_CALLBACK_PATH",
     "BRIDGE_CALLBACK_RE",
     "BRIDGE_EVENT_STATUS",
@@ -91,9 +77,6 @@ __all__ = [
     "BridgeAgentActor",
     "BridgeCallbackServer",
     "ColleagueActor",
-    "MeshAgentActor",
-    "MeshReply",
-    "load_agentirc_client",
     "CANCEL_ATTEMPTS",
     "bound_input_chars",
     "build_invocation_request",
@@ -102,21 +85,13 @@ __all__ = [
     "record_bridge_event",
     "redeliver_bridge",
     "result_from_terminal",
-    "valid_mesh_nick",
 ]
 
 _log = logging.getLogger(__name__)
 
-_NICK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.]*-[A-Za-z0-9][A-Za-z0-9_.-]*$")
-
 
 class AgentActorError(RuntimeError):
-    """Raised for malformed colleague output or a missing optional dependency."""
-
-
-def valid_mesh_nick(nick: str) -> bool:
-    """True for a ``<machine>-<agent>`` nick (no whitespace, a dash between the parts)."""
-    return bool(_NICK_RE.match(nick or ""))
+    """Raised for malformed colleague output."""
 
 
 INSTRUCTION_KEYS = ("instruction", "prompt", "task", "text")
@@ -241,99 +216,6 @@ class ColleagueActor:
             output["changed_files"] = list(doc.get("changed_files") or [])
             return InvocationResult.completed(output)
         return InvocationResult.failed(str(doc.get("error") or doc.get("summary") or "task failed"))
-
-
-# -- mesh -----------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class MeshReply:
-    """A reply seen on the mesh: ``correlation_id`` ties it to the task it answers."""
-
-    correlation_id: str
-    text: str
-    sender: str = ""
-    error: bool = False
-
-
-@runtime_checkable
-class AgentClient(Protocol):
-    """The slice of an IRC/mesh client the adapter needs (sync; bridge async clients)."""
-
-    def send(self, nick: str, text: str, correlation_id: str) -> None: ...
-
-    def replies(self) -> Iterable[MeshReply]:
-        """Return (and consume) replies received since the last call."""
-
-
-class MeshAgentActor:
-    """ActorPort sending a task to a mesh agent and completing on its correlated reply."""
-
-    supports_idempotency_key = False  # in-memory ledger; mesh agents do not dedupe by key
-
-    def __init__(self, *, client: AgentClient) -> None:
-        self._client = client
-        self._pending: dict[str, str] = {}  # correlation id -> idempotency key
-        self._results: dict[str, InvocationResult] = {}  # key -> delivered result
-
-    @staticmethod
-    def correlation_id(idempotency_key: str) -> str:
-        return "cr-" + hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()[:16]
-
-    def pending(self) -> list[str]:
-        return list(self._pending.values())
-
-    def invoke(
-        self,
-        input: Mapping[str, Any],
-        idempotency_key: str,
-        _deadline: datetime,
-        *,
-        context: InvocationContext,
-    ) -> InvocationResult:
-        if idempotency_key in self._results:
-            return self._results[idempotency_key]
-        corr = self.correlation_id(idempotency_key)
-        if corr in self._pending:
-            return InvocationResult.accepted()
-        nick = (context.config or {}).get("nick")
-        if not isinstance(nick, str) or not valid_mesh_nick(nick):
-            return InvocationResult.failed(
-                f"mesh target must be a '<machine>-<agent>' nick, got {nick!r}", retryable=False
-            )
-        instruction = _instruction(input)
-        if not instruction:
-            return InvocationResult.failed(_NO_INSTRUCTION, retryable=False)
-        self._client.send(nick, instruction, corr)  # raises => no ack, same key on retry
-        self._pending[corr] = idempotency_key
-        return InvocationResult.accepted()
-
-    def poll(self, deliver: Callable[[str, InvocationResult], Any]) -> int:
-        """Match fresh replies to pending tasks by correlation id and deliver each once."""
-        delivered = 0
-        for reply in self._client.replies():
-            key = self._pending.pop(reply.correlation_id, None)
-            if key is None:  # unrelated, or a duplicate of one already delivered
-                continue
-            if reply.error:  # not cached: a retry with the same key re-sends the task
-                result = InvocationResult.failed(reply.text)
-            else:
-                result = InvocationResult.completed({"reply": reply.text, "sender": reply.sender})
-                self._results[key] = result
-            deliver(key, result)
-            delivered += 1
-        return delivered
-
-
-def load_agentirc_client(importer: Callable[[str], Any] = import_module) -> Any:
-    """Import and return ``agentirc.agent_client.AgentClient`` (needs the ``agent`` extra)."""
-    try:
-        return importer("agentirc.agent_client").AgentClient
-    except ImportError as exc:
-        raise AgentActorError(
-            "agentirc is required for mesh agents; install with "
-            "'pip install culture-rules[agent]' (distribution agentirc-cli)"
-        ) from exc
 
 
 # -- bridge wire format ---------------------------------------------------------------

@@ -333,7 +333,7 @@ Where #2 refines #1, #2 wins. It is the product-model issue.
 | **Condition** | A predicate over the trigger plus variables/context. | **Never `eval()` user Python.** It is a typed JSON predicate tree, evaluated by a dependency-free evaluator, so the frontend edits it graphically and the backend evaluates it deterministically. A CEL-style text form is advanced/secondary. |
 | **Workflow** | *How* reusable work is done: steps, branching, waits, and agent/code/human work. | Has **inputs, internal variables, steps, outputs**. It must not know which external event triggered it. Each step has typed ports and its own placement. This is the graph React Flow edits. |
 | **Action** | A concrete side effect or terminal operation: comment on a PR, send a message, call a service, run code, ask a human. Distinct from a workflow step. | Retry, timeout and idempotency are explicit fields. |
-| **Actor** | *Who/what can perform work*: agent, human, service/daemon, code/runner, robot, … | **Not a stage in the rule chain.** It is a generic Actor model with concrete types, capabilities, limits and secret references. Agent actors are reached via the Culture mesh. |
+| **Actor** | *Who/what can perform work*: agent, human, service/daemon, code/runner, robot, … | **Not a stage in the rule chain.** It is a generic Actor model with concrete types, capabilities, limits and secret references. An agent actor's work is dispatched through the bridge when `params.bridge_url` is set, otherwise through `colleague work`; no mesh actor ships (removed in 0.48.0). |
 
 Settled constraints that shape the architecture:
 
@@ -491,7 +491,8 @@ Neighbours (checked out as siblings under `../`):
 
 - `events-cli`: the MQTT bus, the external trigger source (the `events`
   extra);
-- `culture`: the mesh, i.e. how agent actors are reached;
+- `culture`: the mesh (the `message` action and agent enrolment); agent
+  actors are not dispatched through it;
 - `callsmith`: structured calls; no callsmith actor type ships;
 - `workledger-cli`, `agenda`, `protocols-cli`: scoped, not integrated.
 
