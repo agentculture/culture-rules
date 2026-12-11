@@ -193,8 +193,9 @@ def test_both_actors_run_a_step_in_one_router(store, clock, fake, state_home):
 def test_a_document_with_both_parameter_sets_is_refused_at_dispatch_not_guessed(store, clock):
     params = dict(run_params(), bridge_url=BRIDGE_ADDR)
     put(store, agent_doc(BOTH, params, machine=HOST))
+    router = router_for(store, clock)
     with pytest.raises(ActorRefused) as refused:
-        router_for(store, clock).limited(BOTH)
+        router.limited(BOTH)
     assert refused.value.code == "run_agent_and_bridge"
 
 
@@ -211,8 +212,9 @@ def test_a_half_configured_actor_is_refused_with_the_missing_field_named(store, 
     doc = agent_doc("half", params, machine=HOST)
     assert (f"params.{missing}", "required") in codes(doc)
     put(store, doc)
+    router = router_for(store, clock)
     with pytest.raises(ActorRefused) as refused:
-        router_for(store, clock).limited("half")
+        router.limited("half")
     assert missing in str(refused.value)
 
 
@@ -256,3 +258,24 @@ def test_the_router_answers_an_unpinned_document_with_a_failing_port_and_no_subm
     assert result.retryable is False
     assert fake.seen(POST, RUNS) == []
     assert fake.requests == []
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("agent_id", 5),
+        ("agent_id", "Not A Mesh Id"),
+        ("harness", "Claude Code"),
+        ("harness", ["claude-code"]),
+        ("caller", "nodash"),
+        ("caller", "x" * 40 + "-rules"),
+    ],
+)
+def test_an_identifier_outside_the_control_apis_format_is_refused(store, clock, name, value):
+    doc = agent_doc("odd", dict(run_params(), **{name: value}), machine=HOST)
+    assert (f"params.{name}", "run_agent_format") in codes(doc)
+    put(store, doc)
+    router = router_for(store, clock)
+    with pytest.raises(ActorRefused) as refused:
+        router.limited("odd")
+    assert refused.value.code == "run_agent_format"

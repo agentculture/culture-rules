@@ -219,7 +219,8 @@ def map_run_result(
     * ``unknown`` fails the step, retryable only when ``idempotent``.
     * an active state (``queued``, ``running``, ``cancelling``) returns ``None``.
 
-    Any other state raises ``ValueError``.
+    Any other state raises ``ValueError``, and so does a succeeded result whose ``commits``
+    is not a list of commit ids (nothing is passed on as a commit that is not one).
     """
     state, run_id = result.get("state"), result.get(_RUN_ID)
     if state in _ACTIVE_STATES:
@@ -240,7 +241,11 @@ def map_run_result(
 
 
 def _succeeded(result: Mapping[str, Any], require_commit: bool) -> InvocationResult:
-    commits = list(result.get("commits") or [])
+    commits = result.get("commits")
+    if commits is None:
+        commits = []
+    if not isinstance(commits, list) or not all(isinstance(c, str) and c for c in commits):
+        raise ValueError("the result's commits are not a list of commit ids")
     if require_commit and not commits:
         return InvocationResult.failed(
             f"no_commit: run {result.get('run_id')} succeeded but left no commit "
@@ -253,7 +258,7 @@ def _succeeded(result: Mapping[str, Any], require_commit: bool) -> InvocationRes
             "state": _COMPLETED_STATE,
             "final_message": result.get("final_message"),
             "branch": result.get("branch"),
-            "commits": commits,
+            "commits": list(commits),
         }
     )
 

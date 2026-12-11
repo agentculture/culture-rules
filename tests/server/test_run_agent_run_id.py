@@ -98,3 +98,15 @@ def test_the_read_does_not_change_the_stored_run(store, client):
     record(store, run_id=AGENT_RUN)
     step_of(client)
     assert "agent_run" not in store.get(RUNS_COLLECTION, WR)["steps"][0]
+
+
+def test_each_iteration_of_a_loop_shows_its_own_agent_run(store, client):
+    """A record's step_id is the step's execution key, not its definition id."""
+    keys = ("loop[0]/body", "loop[1]/body")
+    put_run(store, [waiting("body", key=k) for k in keys] + [waiting("body")])
+    for n, key in enumerate(keys):
+        record(store, step_id=key, run_id=f"run_agent_loop{n}")
+    record(store, step_id="body", run_id=AGENT_RUN)  # a top-level step with the same def id
+    for n, key in enumerate(keys):
+        assert step_of(client, key)["agent_run"]["agent_run_id"] == f"run_agent_loop{n}"
+    assert step_of(client, "body")["agent_run"]["agent_run_id"] == AGENT_RUN

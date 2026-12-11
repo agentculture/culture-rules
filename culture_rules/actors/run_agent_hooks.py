@@ -59,6 +59,7 @@ from culture_rules.store.port import StoreError
 __all__ = [
     "ABANDONED",
     "CANCEL_ATTEMPTS",
+    "STAGE_BUDGET_S",
     "TOKEN_SWEEP_GRACE_S",
     "attempt_over",
     "cancel_ended_runs",
@@ -78,6 +79,11 @@ TOKEN_SWEEP_GRACE_S = 3600.0
 """A token file younger than this is never swept: another node process sharing the token
 directory may have saved it a moment before writing its run id on the record."""
 
+STAGE_BUDGET_S = 20.0
+"""How long one of the two hooks may spend on its records in one node cycle."""
+_stopped_at: dict[tuple[str, str], str] = {}
+"""Per stage and machine, the last record handled by a cycle that ran out of budget."""
+
 Adapters = Callable[[Any], "RunAgentActor | None"]
 """``adapters(actor_id)``: the actor's adapter when this node may act for it, else ``None``."""
 
@@ -96,7 +102,9 @@ _HOOK_ERRORS = (
 )
 """What one record's failure may raise (a store, token file, core or adapter factory error);
 it is logged and the other records go on."""
-_LIVE_STEP = ("waiting", "dispatching")
+_LIVE_STEP = ("waiting", "dispatching", "blocked")
+"""A blocked step, and a pending one marked ``resume``, ask again as the same attempt with
+the same key (the core did not answer or said wait), so their record is still live."""
 
 
 def run_agent_port(adapter: Any) -> RunAgentActor | None:
@@ -123,11 +131,46 @@ def _log_failure(what: str, record: Mapping[str, Any], exc: BaseException) -> No
 # ------------------------------------------------------------------------- the wait hook
 
 
-def deliver_open_runs(store: Any, executor: Any, adapters: Adapters, machine: str) -> int:
-    """Read every open record of ``machine`` once and deliver each run that is over; answer
-    how many deliveries changed a run."""
+def _in_turn(
+    stage: str, machine: str, records: list[dict[str, Any]], budget_s: float
+) -> Iterable[dict[str, Any]]:
+    """``records`` one by one for at most ``budget_s`` seconds, starting after the record
+    the stage stopped at last cycle.
+
+    A core that is slow to answer costs up to one request timeout for each record. The
+    budget keeps one stage from holding the node's cycle (and every other workflow) for the
+    whole backlog; the turn order makes the records it did not reach come first next cycle.
+    """
+    cursor = _stopped_at.pop((stage, machine), None)
+    start = next((i for i, r in enumerate(records) if r["id"] == cursor), -1) + 1
+    began = time.monotonic()
+    for record in records[start:] + records[:start]:
+        if time.monotonic() - began > budget_s:
+            log.warning(
+                "the %s stage stopped after %.0f s with records left; they come first next "
+                "cycle",
+                stage,
+                budget_s,
+            )
+            return
+        yield record
+        _stopped_at[(stage, machine)] = record["id"]
+    _stopped_at.pop((stage, machine), None)
+
+
+def deliver_open_runs(
+    store: Any,
+    executor: Any,
+    adapters: Adapters,
+    machine: str,
+    *,
+    budget_s: float | None = None,
+) -> int:
+    """Read the open records of ``machine`` once each, for at most the stage's budget, and
+    deliver each run that is over; answer how many deliveries changed a run."""
+    budget_s = STAGE_BUDGET_S if budget_s is None else budget_s
     changed = 0
-    for record in rr.list_open(store, machine):
+    for record in _in_turn("deliver", machine, rr.list_open(store, machine), budget_s):
         try:
             adapter = adapters(record.get("actor"))
             if adapter is not None and adapter.deliver(record, executor):
@@ -142,7 +185,8 @@ def deliver_open_runs(store: Any, executor: Any, adapters: Adapters, machine: st
 
 def attempt_over(store: Any, record: Mapping[str, Any]) -> str | None:
     """Why the step attempt behind a record is over, or ``None`` while it is the live attempt
-    of a running workflow run's step (``waiting`` or ``dispatching``), as the bridge's hook."""
+    of a running workflow run's step: ``waiting``, ``dispatching``, or queued to ask again as
+    the same attempt (``blocked``, or ``pending`` with ``resume``)."""
     from culture_rules.engine.runs import RUNS_COLLECTION, step_state  # noqa: PLC0415
 
     run = store.get(RUNS_COLLECTION, record.get("run_id") or "")
@@ -155,9 +199,10 @@ def attempt_over(store: Any, record: Mapping[str, Any]) -> str | None:
         return "step_gone"
     if st.get("attempt") != record.get("attempt"):
         return "superseded"
-    if st.get(_STATUS) not in _LIVE_STEP:
-        return f"step_{st.get('status')}"
-    return None
+    status = st.get(_STATUS)
+    if status in _LIVE_STEP or (status == "pending" and st.get("resume")):
+        return None
+    return f"step_{status}"
 
 
 #: The core said "try again shortly" to a cancel: a try like an unreachable core, not final.
@@ -177,12 +222,15 @@ def cancel_ended_runs(
     machine: str,
     *,
     clock: Callable[[], datetime] | None = None,
+    budget_s: float | None = None,
 ) -> int:
-    """Cancel the run of every open record of ``machine`` whose step attempt is over; answer
-    how many cancels the core accepted. Run ids come from these records only (c33)."""
+    """Cancel the run of every open record of ``machine`` whose step attempt is over, for at
+    most the stage's budget; answer how many cancels the core accepted. Run ids come from
+    these records only (c33)."""
     now = _iso((clock or (lambda: datetime.now(UTC)))())
+    budget_s = STAGE_BUDGET_S if budget_s is None else budget_s
     sent = 0
-    for record in rr.list_open(store, machine):
+    for record in _in_turn("cancel", machine, rr.list_open(store, machine), budget_s):
         try:
             sent += 1 if _cancel_one(store, adapters, record, now) else 0
         except _HOOK_ERRORS as exc:

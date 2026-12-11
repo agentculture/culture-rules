@@ -108,7 +108,7 @@ from culture_rules.machines.heartbeat import (
 )
 from culture_rules.machines.probe import ProbeResult, probe_platform, read_load
 from culture_rules.node import completions
-from culture_rules.node.actors import ACTORS_COLLECTION, ActorRouter, AdapterFactory
+from culture_rules.node.actors import ACTORS_COLLECTION, ActorRefused, ActorRouter, AdapterFactory
 from culture_rules.node.chain import CHAIN_NEEDS_REVIEW
 from culture_rules.node.firing import RULE_FIRES, RuleFiring
 from culture_rules.node.probe_trigger import PROBE_STATE, CommandRunner, ProbeTrigger
@@ -551,7 +551,13 @@ class Node:
         doc = self._store.get(ACTORS_COLLECTION, actor_id) if isinstance(actor_id, str) else None
         if not doc or doc.get("deleted_at") or doc.get(_MACHINE) != self.host:
             return None
-        limited = self.router.limited(actor_id)
+        try:
+            limited = self.router.limited(actor_id)
+        except ActorRefused as exc:
+            # a stored document that breaks the run-agent rules: no adapter, so its records
+            # are left alone and every other actor's records are still served
+            log.warning("actor %s: no run-agent adapter (%s: %s)", actor_id, exc.code, exc)
+            return None
         return run_agent_hooks.run_agent_port(getattr(limited, "inner", None))
 
     def _bridge_adapter(self, actor_id: Any) -> Any:

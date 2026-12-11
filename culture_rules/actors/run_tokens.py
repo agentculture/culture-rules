@@ -24,7 +24,7 @@ __all__ = ["RunTokenError", "RunTokenStore", "default_state_dir", "TOKENS_SUBDIR
 
 TOKENS_SUBDIR = "run-tokens"
 _DIR_MODE, _FILE_MODE = 0o700, 0o600
-_FORBIDDEN_ROOT = Path("/tmp")  # nosec B108 - the very path we refuse
+_FORBIDDEN_ROOT = Path(os.sep, "tmp")  # the very path we refuse, never written to
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 

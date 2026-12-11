@@ -19,6 +19,7 @@ returns ``(path, code, message)`` tuples, ``path`` relative to the actor, and ne
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -33,6 +34,10 @@ BRIDGE_PARAM = "bridge_url"
 RUN_AGENT_PARAMS: tuple[str, ...] = ("agent_id", "harness", "checkouts", "caller")
 """The parameters that mark the run-agent kind; all four are required once one is present."""
 
+_MESH_ID = re.compile(r"^[a-z0-9]{1,32}-[a-z0-9_]+(-[a-z0-9_]+)*$")
+_HARNESS_ID = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+_FORMATS = (("agent_id", _MESH_ID, 96), ("harness", _HARNESS_ID, 64), ("caller", _MESH_ID, 96))
+"""The contract's ``mesh_id`` and ``harness_id`` (culture-agents ``contract/common.json``)."""
 _PARAMS = "params"
 _CHECKOUTS = "checkouts"
 
@@ -66,6 +71,19 @@ def run_agent_errors(params: Any, machine: Any) -> list[tuple[str, str, str]]:
         if not _present(params, name):
             problems.append(
                 (f"{_PARAMS}.{name}", "required", f"a run-agent actor requires params.{name}")
+            )
+    for name, pattern, limit in _FORMATS:
+        value = params.get(name)
+        if _present(params, name) and not (
+            isinstance(value, str) and len(value) <= limit and pattern.match(value)
+        ):
+            problems.append(
+                (
+                    f"{_PARAMS}.{name}",
+                    "run_agent_format",
+                    f"params.{name} must be a string in the control API's format "
+                    f"({pattern.pattern}, at most {limit} characters)",
+                )
             )
     checkouts = params.get(_CHECKOUTS)
     if _present(params, _CHECKOUTS) and not _checkouts_ok(checkouts):

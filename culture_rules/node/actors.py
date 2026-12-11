@@ -152,10 +152,10 @@ def default_factories(store: Any, *, emitter: Any = None) -> dict[str, AdapterFa
             raise ActorRefused(code, f"{path}: {message}")
         return RunAgentActor(
             store,
-            agent_id=str(params["agent_id"]),
-            harness=str(params["harness"]),
+            agent_id=params["agent_id"],
+            harness=params["harness"],
             checkouts=params["checkouts"],
-            caller=str(params["caller"]),
+            caller=params["caller"],
             actor_id=actor.id,
             socket_path=params.get("socket_path"),
         )

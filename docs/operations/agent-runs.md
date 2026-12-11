@@ -79,8 +79,17 @@ not something this feature changes.
 ## Limits to plan for
 
 - A run's question inside a workflow is not supported yet (planned).
-- A store write that fails right after the core created a run can lead to a
-  second run on the next attempt; the first ends by its deadline.
+- A store write that fails right after the core created a run leaves the step
+  blocked: it asks again as the same attempt with the same key, and the core
+  answers with the same run. No second run is started.
+- A submit whose answer is not the contract's (after the core may have created
+  the run) fails the step, not retried; such a run is not tracked and ends by
+  its own deadline.
+- Each of the node's two stages for agent runs (read and deliver; cancel) spends
+  at most 20 seconds in one cycle. With a core that is slow to answer, the
+  records it did not reach come first in the next cycle.
+- A run's reads and its cancel go to the control socket its submit went to,
+  also after the actor's `socket_path` was edited.
 - A step needs at least 60 seconds left to submit; the run's deadline is the
   step's less 60 seconds.
 - Nothing fetches a commit into the checkout.

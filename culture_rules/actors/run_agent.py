@@ -40,8 +40,11 @@ Limits a user of this actor must know:
   as the socket's owner, without the token (``without_token``, spec c5), which the core
   accepts only on its own control socket and records as made without the token, and answers
   :data:`SENT_WITHOUT_TOKEN`. The run id always comes from the node's own record (c33).
-* A store write that fails after the core created the run is raised (no acknowledgement); the
-  executor's retry is a new attempt, so a new key and possibly a second run.
+* A store write of the run id that fails after the core created the run leaves the step
+  blocked: the same attempt asks again with the same key and the core replays the run. A
+  store error before the submit is raised with nothing submitted.
+* A run's reads and its cancel go to the socket its submit went to (kept on the record),
+  whatever the actor's document names later.
 * The commit a step names must already be in the mapped checkout: nothing fetches it.
 * A run's ``failed`` or ``timed_out`` reaches the step as a failure whose message carries the
   run's branch and commit ids; a failed step keeps no outputs.
@@ -86,6 +89,7 @@ from culture_rules.actors.run_mapping import (
 )
 from culture_rules.actors.run_tokens import RunTokenError, RunTokenStore, default_state_dir
 from culture_rules.engine.actorport import FAILED, InvocationContext, InvocationResult
+from culture_rules.store.port import StoreError
 
 __all__ = [
     "CALLER_REF_SCHEME",
@@ -130,6 +134,8 @@ core did not answer (ask again); asked the core as the socket's owner, no token 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _REPO, _HEAD_SHA = "repo", "head_sha"
 _STEP_KEY, _DEADLINE = "step_key", "deadline"
+_SOCKET = "socket"
+"""The record field naming the control socket the attempt's submit went to."""
 _AGENT_RUN_ID = "agent_run_id"
 _KEEP_DEADLINE = frozenset({"unavailable"})
 """Blocked submits whose key may be on record at the core: the repeat keeps the same body."""
@@ -244,9 +250,12 @@ class RunAgentActor:
         self.harness = harness
         self.checkouts = dict(checkouts or {})
         self.actor_id = actor_id
+        self._caller = {"kind": "agent", "id": caller}
+        self._timeout = request_timeout
         self.client = client or BoundedControlClient(
-            {"kind": "agent", "id": caller}, path=socket_path, timeout=request_timeout
+            self._caller, path=socket_path, timeout=request_timeout
         )
+        self._socket = getattr(self.client, "path", None)
         self.tokens = tokens or RunTokenStore(state_dir or default_state_dir())
         self._clock = clock or _utcnow
 
@@ -325,6 +334,7 @@ class RunAgentActor:
         changes = {
             _STEP_KEY: step_key,
             _DEADLINE: sent_deadline,
+            _SOCKET: self._socket,
             "checkout": plan.checkout,
             "base_commit": plan.base_commit,
             REQUIRE_COMMIT: plan.require_commit,
@@ -348,7 +358,13 @@ class RunAgentActor:
                 idempotency_key=submit_key(context.run_id, context.step_id, context.attempt),
                 caller_ref=plan.caller_ref,
             )
-        except CoreUnavailable:
+        except CoreUnavailable as exc:
+            if exc.idempotency_key is None:
+                # the version check failed before any submit was sent: nothing is on record
+                # at the core under the key, so the repeat may send a new deadline
+                self._store.update_if(
+                    rr.AGENT_RUN_RECORDS, rec["id"], {_AGENT_RUN_ID: None}, {_DEADLINE: None}
+                )
             return core_unreachable()  # the outcome is unknown: ask again with the same key
         except CoreRefused as exc:
             return self._refused(rec, plan, exc)
@@ -365,7 +381,21 @@ class RunAgentActor:
         # leave a record naming the run and the token gone for good (a replay never has one).
         if done.run_token:
             self._keep_token(run_id, done.run_token)
-        rr.set_agent_run_id(self._store, rec["id"], run_id)
+        try:
+            rr.set_agent_run_id(self._store, rec["id"], run_id)
+        except StoreError as exc:
+            # the core holds the run and the record does not name it yet. Blocked, not an
+            # error: the step asks again as the same attempt with the same key, the core
+            # replays the run and its id is set then. An error would start a new attempt
+            # with a new key, and a second run beside the first.
+            log.warning(
+                "run %s was accepted but its id could not be stored (%s); the step asks again",
+                run_id,
+                type(exc).__name__,
+            )
+            return InvocationResult.blocked(
+                "the run was accepted but the store did not record its id; the step asks again"
+            )
         return InvocationResult.accepted()
 
     def _keep_token(self, run_id: str, token: str) -> None:
@@ -406,17 +436,30 @@ class RunAgentActor:
 
     # ------------------------------------------------------- for the node hooks
 
+    def client_for(self, record: Mapping[str, Any]) -> ControlClient:
+        """The client for a record's run: on the socket the record's submit went to.
+
+        An actor's ``socket_path`` can be edited while a run is open. The run's reads and
+        its cancel (which carries the run's token) still go to the socket that accepted the
+        run, never to the one the document names now.
+        """
+        socket = record.get(_SOCKET)
+        if not isinstance(socket, str) or not socket or socket == self._socket:
+            return self.client
+        return BoundedControlClient(self._caller, path=socket, timeout=self._timeout)
+
     def poll(self, record: Mapping[str, Any]) -> Outcome | None:
-        """:func:`read_outcome` with this actor's client."""
-        return read_outcome(self.client, record)
+        """:func:`read_outcome` with the record's client."""
+        return read_outcome(self.client_for(record), record)
 
     def deliver(self, record: Mapping[str, Any], executor: Any) -> bool:
-        """:func:`deliver_record` with this actor's store, client and token store."""
-        return deliver_record(self._store, executor, self.client, self.tokens, record)
+        """:func:`deliver_record` with this actor's store, the record's client and the
+        token store."""
+        return deliver_record(self._store, executor, self.client_for(record), self.tokens, record)
 
     def cancel_run(self, record: Mapping[str, Any], *, reason: str | None = None) -> str:
-        """:func:`cancel_record` with this actor's client and token store."""
-        return cancel_record(self.client, self.tokens, record, reason=reason)
+        """:func:`cancel_record` with the record's client and the token store."""
+        return cancel_record(self.client_for(record), self.tokens, record, reason=reason)
 
 
 _INCOMPATIBLE = "incompatible_version"
@@ -551,8 +594,9 @@ def cancel_record(
         return NO_RUN
     try:
         token = tokens.read(run_id)
-    except RunTokenError:
-        log.warning("the token file of run %s is not usable", run_id)
+    except (RunTokenError, OSError, ValueError) as exc:
+        # refused, unreadable or not text: never the content, only the kind of failure
+        log.warning("the token file of run %s is not usable (%s)", run_id, type(exc).__name__)
         token = None
     if token is None:
         log.info("run %s has no kept token: cancelled as the socket's owner", run_id)

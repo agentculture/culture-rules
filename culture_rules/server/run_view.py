@@ -36,7 +36,7 @@ def with_agent_runs(store: StoragePort, run: dict[str, Any]) -> dict[str, Any]:
         return run
     out_steps = []
     for st in steps:
-        rec = records.get(st.get("def")) if isinstance(st, dict) else None
+        rec = records.get(st.get("key")) if isinstance(st, dict) else None  # a record's step_id
         out_steps.append(
             st if rec is None else {**st, "agent_run": {k: rec.get(k) for k in _FIELDS}}
         )

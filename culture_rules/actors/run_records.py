@@ -69,6 +69,19 @@ def _ensure(store: StoragePort) -> None:
         ensure(AGENT_RUN_RECORDS)
 
 
+OPEN_INDEX = "agent_run_records_status_machine"
+_indexed: set[int] = set()  # stores whose index was asked for by this process
+
+
+def _ensure_open_index(store: StoragePort) -> None:
+    """The index the node's two queries use (by status, and by status and machine); a store
+    without ``ensure_index`` (the in-memory one) needs none."""
+    ensure = getattr(store, "ensure_index", None)
+    if callable(ensure) and id(store) not in _indexed:
+        ensure(AGENT_RUN_RECORDS, [("status", 1), ("machine", 1)], name=OPEN_INDEX)
+        _indexed.add(id(store))
+
+
 def write_record(
     store: StoragePort,
     *,
@@ -138,7 +151,13 @@ def set_agent_run_id(store: StoragePort, rec_id: str, agent_run_id: str) -> dict
         AGENT_RUN_RECORDS,
         rec_id,
         {"agent_run_id": None},
-        {"agent_run_id": agent_run_id, "status": SUBMITTED},
+        # a record closed before its submit was answered is open again with its run
+        {
+            "agent_run_id": agent_run_id,
+            "status": SUBMITTED,
+            "terminal_state": None,
+            "terminal_at": None,
+        },
     )
     if res.won:
         return res.document
@@ -163,9 +182,8 @@ def mark_terminal(store: StoragePort, rec_id: str, state: str) -> dict[str, Any]
 def list_open(store: StoragePort, machine: str) -> list[dict[str, Any]]:
     """This machine's records that are not terminal, oldest first."""
     _require_text("machine", machine)
-    found = [
-        d
-        for d in store.find(AGENT_RUN_RECORDS, {"machine": machine})
-        if d.get("status") != TERMINAL
-    ]
+    _ensure_open_index(store)
+    found: list[dict[str, Any]] = []
+    for status in (SUBMITTING, SUBMITTED):  # asked by status: finished records are not read
+        found.extend(store.find(AGENT_RUN_RECORDS, {"machine": machine, "status": status}))
     return sorted(found, key=lambda d: (str(d.get("created_at")), d["id"]))

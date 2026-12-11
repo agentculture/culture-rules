@@ -107,13 +107,15 @@ def test_tmp_through_a_symlink_is_refused(tmp_path, state_dir):
 @pytest.mark.parametrize("bad", ["", "../x", "a/b", ".hidden", "a b", "x" * 200])
 def test_unsafe_run_ids_are_refused(state_dir, bad):
     tokens = rt.RunTokenStore(state_dir)
+    token = _token()
     with pytest.raises(rt.RunTokenError):
-        tokens.save(bad, _token())
+        tokens.save(bad, token)
 
 
 def test_empty_token_is_refused(state_dir):
+    tokens = rt.RunTokenStore(state_dir)
     with pytest.raises(rt.RunTokenError):
-        rt.RunTokenStore(state_dir).save(AR_1, "")
+        tokens.save(AR_1, "")
 
 
 def test_default_state_dir_follows_xdg(monkeypatch):

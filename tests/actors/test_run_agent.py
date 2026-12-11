@@ -375,8 +375,9 @@ def test_a_node_dying_between_the_token_and_the_run_id_loses_nothing(
 
     monkeypatch.setattr(rr, "set_agent_run_id", die)
     deadline = clock() + timedelta(hours=1)
+    context = ctx()
     with pytest.raises(Died):
-        actor.invoke(PR, EK, deadline, context=ctx())
+        actor.invoke(PR, EK, deadline, context=context)
     assert the_record(store)[AGENT_RUN_ID] is None
     monkeypatch.setattr(rr, "set_agent_run_id", real)
     restarted = make_actor(store, clock, client, tokens)

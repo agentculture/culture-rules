@@ -152,13 +152,15 @@ def test_run_deadline_with_more_than_the_margin_left_is_accepted():
 
 
 def test_a_step_with_less_than_the_margin_left_is_refused():
+    step = NOW + timedelta(seconds=59)
     with pytest.raises(rm.StepRefusal, match="60"):
-        rm.run_deadline(NOW + timedelta(seconds=59), NOW)
+        rm.run_deadline(step, NOW)
 
 
 def test_a_step_already_past_its_deadline_is_refused():
+    step = NOW - timedelta(seconds=5)
     with pytest.raises(rm.StepRefusal):
-        rm.run_deadline(NOW - timedelta(seconds=5), NOW)
+        rm.run_deadline(step, NOW)
 
 
 def test_naive_datetimes_are_not_accepted():

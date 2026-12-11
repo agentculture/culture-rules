@@ -92,8 +92,13 @@ Create it as an admin, before any workflow names it. Every parameter:
 | `agent_id` | yes | the mesh id of the agent the core runs, as the allow-list names it |
 | `harness` | yes | the harness id the core runs (`claude-code`, `opencode`, or `stub` for tests) |
 | `checkouts` | yes | map from **clone URL** to the **checkout path on the core's machine**; the lookup is an exact string match (a trailing slash or `.git` is a different URL) |
-| `caller` | yes | the node's one agent principal: the mesh id the core records as the run's owner |
-| `socket_path` | no | the core's control socket, when it is not at the default places above |
+| `caller` | yes | the node's one agent principal: the mesh id the core records as the run's owner. A label, not a proof: the core does not authenticate it, and whoever may edit the actor chooses it |
+| `socket_path` | no | the core's control socket, when it is not at the default places above. A run already submitted keeps the socket its submit went to: an edit here applies to later submits only |
+
+`agent_id` and `caller` must be mesh ids (`<node>-<agent>`, lowercase) and
+`harness` a harness id (lowercase words joined by `-`), as the control API
+defines them; anything else is refused when the actor is saved (code
+`run_agent_format`) and again at dispatch.
 
 And one field of the actor itself:
 
@@ -367,13 +372,21 @@ of its machine each cycle. Nothing is held only in memory.
 
 Limits an operator must know:
 
-- A store write that **fails right after the core created a run** is raised
-  without an acknowledgement; the engine's retry is a new attempt, so a new key
-  and possibly **a second run**. The first one ends by its deadline.
+- A store write that **fails right after the core created a run** leaves the
+  step blocked: it asks again as the same attempt with the same key, the core
+  answers with the same run, and its id is recorded then. No second run.
+- A submit answered with something that is **not the contract's** fails the
+  step, not retried. If the core did create a run, it is not tracked and ends
+  by its own deadline.
+- With a core that is **slow to answer**, each of the two stages (read and
+  deliver; cancel) stops after 20 seconds in a cycle; the records it did not
+  reach come first in the next cycle.
 - A record whose **actor was deleted, disabled or pinned elsewhere** is left
   alone: its step ends by its own deadline and its run by the run's.
 - A record with **no run id** whose attempt is over (the submit never answered)
   is closed as `abandoned`; a run the core may hold for it ends by its deadline.
+  A step that is blocked (the core did not answer, or said wait) is not over:
+  its record stays open and the step asks again with the same key.
 - Loop steps show the **latest attempt's** record in `agent_run`.
 - Neither the node nor a step steers, answers or supervises a run.
 
@@ -409,7 +422,9 @@ its checkout. The socket directory must be mode 0700 and the socket path short
 
 ```bash
 CORE=/path/to/culture-agents            # a built checkout of culture-agents
+mkdir -p "$HOME/.cache"
 STUB=$(mktemp -d "$HOME/.cache/ca-stub.XXXXXX")       # mode 0700, short path
+: "${STUB:?no temporary directory was made: stop here}"
 mkdir -p "$STUB/config/culture-agents" "$STUB/state" "$STUB/demo-repo"
 
 # a checkout with one commit
