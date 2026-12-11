@@ -270,9 +270,11 @@ outputs.
 A `for_each` loop gives each body step the current item as an input named
 `item`. The actor reads the instruction only from `instruction`, `prompt`,
 `task` or `text`, so an item is not the instruction by itself: give the loop an
-`instruction` input (the same text for every iteration) and declare `item` as an
-input of the body step. The item then reaches the agent in the JSON block of the
-other inputs, after the instruction. Each iteration is its own culture-agents
+`instruction` input (the same text for every iteration), and declare both
+`instruction` and `item` as inputs of the body step. A body step receives only
+the loop inputs it declares by name, so `repo` and `head_sha` are declared the
+same way, on the loop and on the body step. The item then reaches the agent in
+the JSON block of the other inputs, after the instruction. Each iteration is its own culture-agents
 run with its own branch. An instruction that differs per item with no shared
 text is not built (planned).
 
