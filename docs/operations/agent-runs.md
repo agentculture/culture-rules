@@ -62,10 +62,22 @@ files nothing names after an hour; the run is then cancelled without a token).
   a real run is NOT VERIFIED.
 - **The socket**: the node and the core run under the same user and the socket
   path matches the actor's `socket_path` or the default. A refused or missing
-  socket makes steps wait (blocked), not fail, until the run deadline the step
-  first sent has passed (about its timeout less a minute); then the step fails.
-- **Open records**: any record whose actor was deleted or pinned elsewhere is
-  left alone; its step ends by its own deadline.
+  socket makes a step wait (blocked) until the run deadline its attempt's first
+  try sent has passed (about the step's `timeout_s` less a minute). Then that
+  attempt fails, retryable, because the core never saw it: the step's retry
+  policy starts a new attempt with a new key and a new deadline, and with no
+  attempt left the step fails. An outage in which a submit may have reached the
+  core (sent and its answer lost, `unavailable`, `internal`, or an answer outside
+  the contract) ends the attempt the same way, but it is retried only when the
+  step is declared `config.idempotent: true`
+  ([../actors/agents.md](../actors/agents.md#refusals-and-outages)).
+- **Open records**: a record whose actor was deleted, disabled or unpinned is
+  left alone; its step ends by its own deadline. A record whose actor was
+  pinned to another machine since its attempt was sent stays with this
+  machine's node, which delivers, cancels or closes it, unless no try of its
+  attempt may have reached the core: the new machine then closes it
+  `not_submitted` when it finds it, so a retired machine leaves nothing open.
+  Only this machine's open records with no run id hold back its token sweep.
 - **Branches**: `agents branches list --repo <checkout>` on a schedule you
   choose. culture-rules removes no run branch.
 
@@ -80,22 +92,35 @@ not something this feature changes.
 ## Limits to plan for
 
 - A run's question inside a workflow is not supported yet (planned).
-- A store write that fails right after the core created a run leaves the step
-  blocked: it asks again as the same attempt with the same key, and the core
-  answers with the same run. No second run is started.
-- A submit whose answer is not the contract's (after the core may have created
-  the run) fails the step, not retried; such a run is not tracked and ends by
-  its own deadline.
+- A store error once a try of an attempt may have reached the core (right
+  after the core created a run, noting how a try ended, closing a refused
+  record, or reading the record on a repeat) leaves the step blocked
+  (`store_error:`): it asks again as the same attempt with the same key, and the
+  core answers with the same run. No second run is started.
+- A submit whose answer is not the contract's, or is `internal`, after it was
+  sent is treated as a lost answer: the step stays blocked and asks again with
+  the same key, and the core's replay names the run, which is then tracked
+  (cancelled as the socket's owner, a replay having no token). Such answers
+  until the attempt's run deadline fail it with a message that says so, retried
+  only for an idempotent step.
+- A refusal that fails the step (`denied`, `invalid`, `unsupported`, an
+  incompatible version) after an earlier try of the attempt may have reached
+  the core closes the record `abandoned`, not `not_submitted`, and the step's
+  message says a run may exist and ends by its own deadline.
+- Each machine needs its own state directory for the token files: a node sweeps
+  only with its own machine's open records in view.
 - Each of the node's two stages for agent runs (read and deliver; cancel) starts
   no further record after 20 seconds in one cycle and goes on from there in the
   next; the record in hand is finished first (up to about 45 seconds more).
 - A run's reads and its cancel go to the control socket its submit went to,
   also after the actor's `socket_path` was edited.
-- Do not edit an actor's machine or `socket_path` while one of its steps is
-  blocked before its submit was answered. After a move to another machine the
-  repeat's run is read and cancelled by no node; after a socket edit a run the
-  first submit may have made on the old core is not tracked. Either ends by its
-  own deadline.
+- An attempt keeps the machine and `socket_path` of its first try. A blocked
+  repeat after a `socket_path` edit still goes to the first socket. A blocked
+  repeat after the actor was pinned to another machine submits nothing: the
+  attempt fails `moved:` (retryable when no try reached the core, otherwise only
+  for an idempotent step). With no try that may have reached the core the new
+  machine closes the record at once; otherwise the first machine's node closes
+  it. The next attempt runs on the new machine.
 - A step needs at least 60 seconds left to submit; the run's deadline is the
   step's less 60 seconds.
 - Nothing fetches a commit into the checkout.

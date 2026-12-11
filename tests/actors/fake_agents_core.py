@@ -5,12 +5,13 @@ records every request (``requests``, ``seen``), answers each route from the cont
 and lets a test replace one route's answer (``respond``), answer through a ``handler`` first, or
 make POSTs take effect but answer too late (``post_stalls``, which makes a client time out). Unix
 socket paths are limited to about 100 characters: create the socket in a short temporary
-directory (``short_socket_dir``).
+directory (``short_socket_dir``, which does not follow ``TMPDIR``).
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import socketserver
@@ -43,8 +44,20 @@ _PATTERNS = [
 ]
 
 
+_SHORT_ROOTS = ("/tmp", "/var/tmp")  # nosec B108 - a fresh mkdtemp directory under one
+"""Short system directories tried first: ``TMPDIR`` can be too long for a socket path."""
+
+
 def short_socket_dir() -> Path:
-    """A fresh short directory for a socket; the caller removes it with ``shutil.rmtree``."""
+    """A fresh short directory for a socket; the caller removes it with ``shutil.rmtree``.
+
+    ``tempfile.mkdtemp`` makes it (an unpredictable name, mode 0700) under the first of
+    :data:`_SHORT_ROOTS` that is a writable directory, whatever ``TMPDIR`` says, and under the
+    default temporary directory only when none is.
+    """
+    for root in _SHORT_ROOTS:
+        if os.path.isdir(root) and os.access(root, os.W_OK | os.X_OK):
+            return Path(tempfile.mkdtemp(prefix="ac-", dir=root))
     return Path(tempfile.mkdtemp(prefix="ac-"))
 
 

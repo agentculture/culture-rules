@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test";
 import {
   ACTORS,
+  AGENT_RUN,
   EXPORT_RESULT,
   REPOS,
   SUMMARIZE_DOCUMENT_DESCRIBED,
@@ -23,7 +24,8 @@ export interface Recorded {
 /**
  * The Workflows tab's API on top of e2e/fixtures/api.ts (compose: call
  * `mockApi(page)` first; routes registered later win). Serves full workflow
- * definitions, actors, the persisted run state of run-7, /export, /import
+ * definitions, actors, the persisted run state of run-7 (and run-10, whose steps wait on
+ * culture-agents runs), /export, /import
  * and /repos, recording every call with its method and body. Workflows can
  * be created (409 on a taken id), enabled / disabled, soft-deleted (409
  * while a rule uses one) and restored; `start` replaces the stored list
@@ -193,6 +195,7 @@ export async function mockWorkflowsApi(
     if (path === "/api/runs") return json(200, { items: workflowRunsFor(now) });
     if (path === "/api/runs/run-7") return json(200, RUN_7);
     if (path === "/api/runs/run-8") return json(200, STARTED_RUN);
+    if (path === "/api/runs/run-10") return json(200, AGENT_RUN);
     if (path === "/api/runs/run-9") {
       // Running on the first read, finished (with its exported outputs) on the next.
       formRunPolls += 1;

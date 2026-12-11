@@ -54,6 +54,7 @@ __all__ = [
     "map_submit_error",
     "map_wait_error",
     "run_deadline",
+    "unknown_outcome",
 ]
 
 TEXT_LIMIT = 100000
@@ -228,16 +229,25 @@ def map_run_result(
     if state == _COMPLETED_STATE:
         return _succeeded(result, require_commit)
     if state == _UNKNOWN_STATE:
-        return InvocationResult.failed(
+        return unknown_outcome(
             f"unknown: run {run_id} ended in a state the core could not establish; "
             "its outcome is not assumed",
-            retryable=idempotent,
+            idempotent=idempotent,
         )
     if state in _FAILED_STATES:
         return InvocationResult.failed(
             _describe_failed(str(state), run_id, result), retryable=_FAILED_STATES[state]
         )
     raise ValueError(f"unrecognised run state {state!r}")
+
+
+def unknown_outcome(text: str, *, idempotent: bool) -> InvocationResult:
+    """The step's failure for an outcome culture-rules cannot know (c12): a run that ended
+    ``unknown``, or a step attempt that ended while a submit may have reached the core and no
+    answer named its run. Retryable only when the step is declared idempotent
+    (``config.idempotent: true``): a retry may then run the work twice, which the step said is
+    safe; otherwise the step fails and nothing runs again."""
+    return InvocationResult.failed(text, retryable=idempotent)
 
 
 def _succeeded(result: Mapping[str, Any], require_commit: bool) -> InvocationResult:

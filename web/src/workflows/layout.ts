@@ -22,17 +22,30 @@ const PORT_ROW = 30;
 const PORT_PAD = 18;
 /** Room for a run overlay's "succeeded on spark" line, so a run never makes cards touch. */
 const RUN_ROW = 30;
+/**
+ * Room for a culture-agents run line (nodes.tsx `AgentRunLine`, workflows.css `.wf-card__agent`):
+ * a 4px margin, the 18px label, a 50-character run id wrapped over at most four 16px lines of
+ * 12px monospace in the card's 162px, and the state over at most two 18px lines (2px gaps):
+ * 4 + 18 + 2 + 64 + 2 + 36 = 126, rounded up.
+ */
+export const AGENT_RUN_ROW = 130;
+const NONE: ReadonlySet<string> = new Set();
 
 export type Positions = Record<string, { x: number; y: number }>;
 
-/** An expanded card's height on the board: header, title, one 30px row per port. */
-export function cardHeight(ports: number, io = false): number {
-  return io ? HEADER + 24 + PORT_ROW * ports : HEADER + TITLE + PORT_PAD + PORT_ROW * ports + RUN_ROW;
+/** An expanded card's height on the board: header, title, one 30px row per port (and an agent run line). */
+export function cardHeight(ports: number, io = false, agentRun = false): number {
+  if (io) return HEADER + 24 + PORT_ROW * ports;
+  return HEADER + TITLE + PORT_PAD + PORT_ROW * ports + RUN_ROW + (agentRun ? AGENT_RUN_ROW : 0);
 }
 
-/** A compact card's height: header and title (a step, room for a run line too), or the io count line. */
-export function compactHeight(io = false): number {
-  return io ? HEADER + 24 + PORT_ROW : HEADER + TITLE + PORT_PAD + RUN_ROW;
+/**
+ * A compact card's height: header and title (a step, room for a run line too, and for an agent
+ * run line when it shows one), or the io count line.
+ */
+export function compactHeight(io = false, agentRun = false): number {
+  if (io) return HEADER + 24 + PORT_ROW;
+  return HEADER + TITLE + PORT_PAD + RUN_ROW + (agentRun ? AGENT_RUN_ROW : 0);
 }
 
 /** A node's port count (both sides), by id. */
@@ -45,17 +58,19 @@ function portCount(wf: WorkflowDef, id: string): { ports: number; io: boolean } 
 
 /**
  * Each node's height on the board: compact, or — for the `expanded` node — from its
- * port count; or its measured height, if taller.
+ * port count; or its measured height, if taller. `agentRuns` are the steps whose card shows
+ * a culture-agents run line.
  */
 export function nodeHeights(
   wf: WorkflowDef,
   measured: Readonly<Record<string, number>> = {},
   expanded: string | null = null,
+  agentRuns: ReadonlySet<string> = NONE,
 ): Record<string, number> {
   const out: Record<string, number> = {};
-  for (const n of graphOf(wf).nodes) {
+  for (const n of graphOf(wf, agentRuns).nodes) {
     const { ports, io } = portCount(wf, n.id);
-    const estimate = n.id === expanded ? cardHeight(ports, io) : n.height;
+    const estimate = n.id === expanded ? cardHeight(ports, io, agentRuns.has(n.id)) : n.height;
     out[n.id] = Math.max(estimate, measured[n.id] ?? 0);
   }
   return out;
@@ -98,11 +113,11 @@ export function canvasHeight(bounds: Bounds, zoom = 1): number {
   return Math.max(CANVAS_MIN_HEIGHT, CANVAS_TOP + (bounds.maxY - bounds.minY) * zoom + CANVAS_BOTTOM);
 }
 
-function graphOf(wf: WorkflowDef) {
+function graphOf(wf: WorkflowDef, agentRuns: ReadonlySet<string> = NONE) {
   const steps = wf.steps ?? [];
   const nodes = [
     { id: INPUTS_NODE, width: CARD_WIDTH, height: compactHeight(true) },
-    ...steps.map((s) => ({ id: s.id, width: CARD_WIDTH, height: compactHeight() })),
+    ...steps.map((s) => ({ id: s.id, width: CARD_WIDTH, height: compactHeight(false, agentRuns.has(s.id)) })),
     { id: OUTPUTS_NODE, width: CARD_WIDTH, height: compactHeight(true) },
   ];
   const ids = new Set(nodes.map((n) => n.id));
@@ -120,8 +135,8 @@ function graphOf(wf: WorkflowDef) {
 }
 
 /** Deterministic fallback (no elk): longest-path layers, stacked in order. */
-export function columnLayout(wf: WorkflowDef): Positions {
-  const { nodes, edges } = graphOf(wf);
+export function columnLayout(wf: WorkflowDef, agentRuns: ReadonlySet<string> = NONE): Positions {
+  const { nodes, edges } = graphOf(wf, agentRuns);
   const layer = new Map<string, number>(nodes.map((n) => [n.id, 0]));
   // One relaxation pass per node bounds the longest path.
   for (const _pass of nodes) {
@@ -148,8 +163,8 @@ export function columnLayout(wf: WorkflowDef): Positions {
 
 let elk: ElkApi | null = null;
 
-export async function elkLayout(wf: WorkflowDef): Promise<Positions> {
-  const { nodes, edges } = graphOf(wf);
+export async function elkLayout(wf: WorkflowDef, agentRuns: ReadonlySet<string> = NONE): Promise<Positions> {
+  const { nodes, edges } = graphOf(wf, agentRuns);
   if (!elk) {
     const { default: ELK } = await import("elkjs/lib/elk.bundled.js");
     elk = new ELK();
@@ -186,10 +201,10 @@ export async function elkLayout(wf: WorkflowDef): Promise<Positions> {
 }
 
 /** elk when it can, the column fallback when it cannot. */
-export async function layoutWorkflow(wf: WorkflowDef): Promise<Positions> {
+export async function layoutWorkflow(wf: WorkflowDef, agentRuns: ReadonlySet<string> = NONE): Promise<Positions> {
   try {
-    return await elkLayout(wf);
+    return await elkLayout(wf, agentRuns);
   } catch {
-    return columnLayout(wf);
+    return columnLayout(wf, agentRuns);
   }
 }

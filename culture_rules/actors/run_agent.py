@@ -40,11 +40,30 @@ Limits a user of this actor must know:
   as the socket's owner, without the token (``without_token``, spec c5), which the core
   accepts only on its own control socket and records as made without the token, and answers
   :data:`SENT_WITHOUT_TOKEN`. The run id always comes from the node's own record (c33).
-* A store write of the run id that fails after the core created the run leaves the step
-  blocked: the same attempt asks again with the same key and the core replays the run. A
-  store error before the submit is raised with nothing submitted.
-* A run's reads and its cancel go to the socket its submit went to (kept on the record),
-  whatever the actor's document names later.
+* Once a try of the attempt may have reached the core (a send was attempted in this call, or
+  the record says an earlier try may have), ``invoke`` never raises: a store error (writing
+  the run id, noting how a try ended, closing a refused record, the conflict branch, or
+  reading the record on a repeat) leaves the step blocked, so the same attempt asks again
+  with the same key and the core replays the run. An exception would reach the engine as no
+  acknowledgement, which starts a new attempt with a new key: a second run. A store error
+  while no try can have reached the core is raised with nothing submitted.
+* An attempt keeps the machine and the socket of its first try (fixed on the record before
+  the first send): its repeats, its run's reads and its cancel go to that socket, whatever
+  the actor's document names later; a repeat on another machine submits nothing and ends
+  the attempt (``moved:``). When no try of that attempt may have reached the core, the
+  machine that finds it closes its record :data:`NOT_SUBMITTED` there (no run can exist);
+  otherwise the record stays open for its own machine's node.
+* A submit answered outside the contract (including a typed error whose code the contract
+  does not list) or answered ``internal`` is a lost answer: blocked, asked again with the
+  same key, and the core's replay names the run.
+* A final refusal (``denied``, ``invalid``, ``unsupported``, an incompatible version, a bad
+  version answer) closes the record :data:`NOT_SUBMITTED` only when no try of the attempt
+  may have reached the core; otherwise it closes it :data:`ABANDONED` and the step's message
+  says a run may exist and ends by its own deadline.
+* A blocked attempt whose first run deadline has passed ends by the rule for an unknown
+  outcome (:func:`~culture_rules.actors.run_mapping.unknown_outcome`): retryable when no try
+  of it can have reached the core (``submit_may_have_reached`` on the record), otherwise only
+  for a step declared ``config.idempotent``.
 * The commit a step names must already be in the mapped checkout: nothing fetches it.
 * A run's ``failed`` or ``timed_out`` reaches the step as a failure whose message carries the
   run's branch and commit ids; a failed step keeps no outputs.
@@ -73,9 +92,11 @@ from culture_rules.actors.agents_client import (
     CoreRefused,
     CoreUnavailable,
     IncompatibleVersion,
+    _describe,
 )
 from culture_rules.actors.run_mapping import (
     SUBMIT_BLOCKED,
+    SUBMIT_FAILED,
     StepRefusal,
     build_task,
     check_no_settings,
@@ -86,12 +107,14 @@ from culture_rules.actors.run_mapping import (
     map_submit_error,
     map_wait_error,
     run_deadline,
+    unknown_outcome,
 )
 from culture_rules.actors.run_tokens import RunTokenError, RunTokenStore, default_state_dir
 from culture_rules.engine.actorport import FAILED, InvocationContext, InvocationResult
 from culture_rules.store.port import StoreError
 
 __all__ = [
+    "ABANDONED",
     "CALLER_REF_SCHEME",
     "MAX_RETRY_PAUSE_S",
     "NO_RUN",
@@ -125,7 +148,11 @@ IDEMPOTENT = "idempotent"
 BASE_COMMIT_FIELD = "/base_commit"
 CALLER_REF_VALUE_LIMIT = 256
 NOT_SUBMITTED = "not_submitted"
-"""The terminal state of a record whose submit the core refused (no run exists)."""
+"""The terminal state of a record whose attempt ended with no try that may have reached the
+core (no run exists)."""
+ABANDONED = "abandoned"
+"""The terminal state of a record with no run id whose attempt is over while a try of it may
+have reached the core: a run the core may hold for it is not known and ends by its deadline."""
 
 SENT, NO_RUN, UNREACHABLE = "sent", "no_run", "unreachable"
 SENT_WITHOUT_TOKEN = "sent_without_token"  # nosec B105 - an outcome name, not a secret
@@ -138,8 +165,45 @@ _STEP_KEY, _DEADLINE = "step_key", "deadline"
 _SOCKET = "socket"
 """The record field naming the control socket the attempt's submit went to."""
 _AGENT_RUN_ID = "agent_run_id"
-_KEEP_DEADLINE = frozenset({"unavailable"})
-"""Blocked submits whose key may be on record at the core: the repeat keeps the same body."""
+_MACHINE = "machine"
+_REACHED = "submit_may_have_reached"
+"""Record field: whether a try of the attempt's submit that has ended may have reached the
+core. Written false before the first send and only ever written true after that (once true,
+always true); read with :data:`_SENDING` when the attempt ends with no run id."""
+_SENDING = "submit_sending"
+"""Record field: true from just before a try is sent until how it ended is noted, so a node
+that dies mid-send leaves a record that counts as reached."""
+_LAST_TRY = "submit_last_try"
+"""Record field: how the attempt's last try that left the step blocked ended."""
+UNREACHABLE_TRY, UNANSWERED_TRY = "unreachable", "unanswered"
+UNAVAILABLE_TRY, HELD_TRY, OUTSIDE_CONTRACT_TRY = "unavailable", "held", "outside_contract"
+INTERNAL_TRY = "internal"
+_CONTRACT_CODES = SUBMIT_BLOCKED | SUBMIT_FAILED
+"""Every error code the contract lists; a typed error with another code is outside it."""
+_INTERNAL = "internal"
+_LOST_KINDS = {_INTERNAL: INTERNAL_TRY}
+"""The last-try kind of a refusal after the send that is a lost answer; any other is outside
+the contract."""
+_MAY_EXIST = (
+    "a try of this attempt may have reached the core earlier, so a run may exist; it ends by "
+    "its own deadline"
+)
+_NO_RUN_MADE = frozenset({"limit_reached", "admission_held"})
+"""Blocked submits the core answered without recording the key: the repeat may send a new
+deadline (every other blocked try keeps the first, the key may be on record at the core)."""
+MAY_HAVE_REACHED = "may_have_reached"
+"""The attribute :class:`BoundedControlClient` sets on a final :class:`CoreUnavailable`."""
+_NEVER_CONNECTED = frozenset({_describe(FileNotFoundError()), _describe(ConnectionRefusedError())})
+"""The cited client's reasons for a try that never connected: no socket, connection refused."""
+_EXPIRED = {
+    UNREACHABLE_TRY: "core_unreachable: the core could not be reached",
+    UNANSWERED_TRY: "unanswered: the core's answer to the submit was lost",
+    UNAVAILABLE_TRY: "unavailable: the core answered unavailable",
+    OUTSIDE_CONTRACT_TRY: "bad_answer: the core's answer to the submit did not fit the contract",
+    INTERNAL_TRY: "internal: the core answered internal to the submit",
+}
+"""The start of the step's failure message when the attempt's run deadline passes while the
+step is blocked, by the attempt's last try."""
 
 
 def _digest(*parts: Any) -> str:
@@ -199,10 +263,35 @@ def _utcnow() -> datetime:
 class BoundedControlClient(ControlClient):
     """The cited client with the wait between keyed attempts capped at
     :data:`MAX_RETRY_PAUSE_S`, so a core's long ``retry_after_ms`` cannot hold a node cycle.
-    Otherwise the cited ``post_keyed`` unchanged: the identical body and key."""
+    Otherwise the cited ``post_keyed`` unchanged: the identical body and key.
+
+    It also notes, for each keyed request, whether any of its tries may have reached the core:
+    a try that failed with no socket or a refused connection never did (the core never saw
+    it); any other failed try (a timeout, a reset, an answer) may have. A final
+    :class:`CoreUnavailable` carries the answer as :data:`MAY_HAVE_REACHED`.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._reached: dict[str, bool] = {}
+
+    def post_keyed(self, route: str, body: dict[str, Any]) -> dict[str, Any]:
+        key = body.get("idempotency_key")
+        self._reached.pop(key, None)  # type: ignore[arg-type]
+        try:
+            return super().post_keyed(route, body)
+        finally:
+            self._reached.pop(key, None)  # type: ignore[arg-type]
 
     def _retry_wait(self, exc: ClientError, key: str, *, last: bool) -> float:
-        return max(0.0, min(super()._retry_wait(exc, key, last=last), MAX_RETRY_PAUSE_S))
+        never = isinstance(exc, CoreUnavailable) and exc.reason in _NEVER_CONNECTED
+        self._reached[key] = self._reached.get(key, False) or not never
+        try:
+            wait = super()._retry_wait(exc, key, last=last)
+        except ClientError:
+            setattr(exc, MAY_HAVE_REACHED, self._reached.get(key, True))
+            raise
+        return max(0.0, min(wait, MAX_RETRY_PAUSE_S))
 
 
 @dataclass(frozen=True)
@@ -275,25 +364,65 @@ class RunAgentActor:
             plan = self._plan(input, context)
         except StepRefusal as exc:
             return InvocationResult.failed(str(exc), retryable=False)
-        rec_id = rr.record_id(context.run_id, context.step_id, context.attempt)
-        rec = rr.get_record(self._store, rec_id)
-        if rec is not None and rec.get(_AGENT_RUN_ID):
+        progress = _Progress()
+        try:
+            return self._invoke_planned(plan, idempotency_key, deadline, context, progress)
+        except Exception as exc:  # noqa: BLE001 - see below
+            if not progress.may_have_reached:
+                raise  # no try of the attempt can have reached the core: nothing to repeat
+            # A try may have reached the core. An exception would be no acknowledgement to
+            # the engine, which retries with a new attempt and a new key: a second run. The
+            # same attempt asks again with the same key instead, and the core replays the run.
+            log.warning(
+                "the store failed after a submit of attempt %s may have reached the core (%s); "
+                "the step asks again with the same key",
+                context.attempt,
+                type(exc).__name__,
+            )
+            return InvocationResult.blocked(
+                f"store_error: the store failed ({type(exc).__name__}) after a submit of this "
+                "attempt may have reached the core; the step asks again with the same key"
+            )
+
+    def _invoke_planned(
+        self,
+        plan: _Plan,
+        step_key: str,
+        deadline: datetime,
+        context: InvocationContext,
+        progress: _Progress,
+    ) -> InvocationResult:
+        rec = rr.get_record(
+            self._store, rr.record_id(context.run_id, context.step_id, context.attempt)
+        )
+        if rec is None:
+            progress.may_have_reached = False  # no record: no try of this attempt was sent
+            try:  # refused before a submit: a first try writes no record
+                run_deadline(deadline, self._clock())
+            except StepRefusal as exc:
+                return InvocationResult.failed(str(exc), retryable=False)
+            rec = rr.write_record(
+                self._store,
+                run_id=context.run_id,
+                step_id=context.step_id,
+                attempt=context.attempt,
+                actor=self.actor_id or context.actor or "unnamed",
+                machine=context.host,
+                socket=self._socket,
+            )
+        else:
+            progress.may_have_reached = _may_have_reached(rec)
+        if rec.get(_AGENT_RUN_ID):
             return InvocationResult.accepted()  # submitted already: the wait hook delivers
+        ended = self._attempt_ended(rec, plan, context)
+        if ended is not None:
+            return ended
         try:
             sent_deadline = self._run_deadline(rec, deadline)
-        except StepRefusal as exc:  # refused before a submit (a first try writes no record)
+        except StepRefusal as exc:
             return InvocationResult.failed(str(exc), retryable=False)
-        rec = rr.write_record(
-            self._store,
-            run_id=context.run_id,
-            step_id=context.step_id,
-            attempt=context.attempt,
-            actor=self.actor_id or context.actor or "unnamed",
-            machine=context.host,
-        )
-        if rec.get(_AGENT_RUN_ID):
-            return InvocationResult.accepted()
-        self._remember(rec, plan, idempotency_key, sent_deadline)
+        self._remember(rec, plan, step_key, sent_deadline)
+        progress.may_have_reached = True  # the record now says a try is being sent
         return self._submit(rec, plan, sent_deadline, context)
 
     def _plan(self, input: Mapping[str, Any], context: InvocationContext) -> _Plan:
@@ -315,33 +444,78 @@ class RunAgentActor:
             idempotent=config.get(IDEMPOTENT) is True,
         )
 
-    def _run_deadline(self, rec: Mapping[str, Any] | None, step_deadline: datetime) -> str:
-        """The run deadline to send: the one this attempt sent first (a repeat must send the
-        identical request), else the step's deadline less the margin. Refused before a
-        submit when the step has less than the margin left, or the first one has passed."""
-        stored = rec.get(_DEADLINE) if rec is not None else None
-        if not isinstance(stored, str):
-            return deadline_text(run_deadline(step_deadline, self._clock()))
-        if datetime.fromisoformat(stored) <= self._clock():
-            raise StepRefusal(
-                f"the run deadline this attempt first sent ({stored}) has passed; "
-                "nothing was submitted again"
+    def _attempt_ended(
+        self, rec: Mapping[str, Any], plan: _Plan, context: InvocationContext
+    ) -> InvocationResult | None:
+        """The step's failure when a repeat of an attempt with no run id must not submit,
+        else ``None``: the actor now runs on another machine than the attempt's record, or the
+        run deadline the attempt first sent has passed. Nothing is submitted either way."""
+        machine = rec.get(_MACHINE)
+        if machine != context.host:
+            # closed here when no run can exist; otherwise it stays open for the node of its
+            # machine, which cancels or closes it (its token file and socket are there)
+            return self._close_if_never_reached(
+                rec,
+                _attempt_failed(
+                    rec,
+                    plan,
+                    f"moved: attempt {context.attempt} of this step was first sent from "
+                    f"machine {machine}, and the actor now runs on {context.host}; nothing "
+                    f"was submitted from {context.host}",
+                ),
             )
-        return stored
+        stored = rec.get(_DEADLINE)
+        if not isinstance(stored, str) or datetime.fromisoformat(stored) > self._clock():
+            return None
+        start = _EXPIRED.get(rec.get(_LAST_TRY), "the step stayed blocked")
+        return self._close_if_never_reached(
+            rec,
+            _attempt_failed(
+                rec,
+                plan,
+                f"{start} until the run deadline this attempt first sent ({stored}) passed; "
+                "nothing was submitted again",
+            ),
+        )
+
+    def _close_if_never_reached(
+        self, rec: Mapping[str, Any], result: InvocationResult
+    ) -> InvocationResult:
+        """Close the record :data:`NOT_SUBMITTED` when no try of its attempt may have reached
+        the core (no run can exist); answer ``result``."""
+        if not _may_have_reached(rec):
+            rr.mark_terminal(self._store, rec["id"], NOT_SUBMITTED, only_without_run=True)
+        return result
+
+    def _run_deadline(self, rec: Mapping[str, Any], step_deadline: datetime) -> str:
+        """The run deadline to send: the one this attempt sent first (a repeat must send the
+        identical request), else the step's deadline less the margin (refused before a submit
+        when the step has less than the margin left). A passed first deadline is
+        :meth:`_attempt_ended`'s."""
+        stored = rec.get(_DEADLINE)
+        if isinstance(stored, str):
+            return stored
+        return deadline_text(run_deadline(step_deadline, self._clock()))
 
     def _remember(
         self, rec: Mapping[str, Any], plan: _Plan, step_key: str, sent_deadline: str
     ) -> None:
-        """Put what a repeat and the wait hook need on the record, before the submit."""
-        changes = {
+        """Put what a repeat and the wait hook need on the record, before the submit, and
+        mark that a try is being sent (:meth:`_try_blocked` notes how it ended)."""
+        changes: dict[str, Any] = {
             _STEP_KEY: step_key,
             _DEADLINE: sent_deadline,
-            _SOCKET: self._socket,
             "checkout": plan.checkout,
             "base_commit": plan.base_commit,
             REQUIRE_COMMIT: plan.require_commit,
             IDEMPOTENT: plan.idempotent,
+            _SENDING: True,
         }
+        if not isinstance(rec.get(_REACHED), bool):
+            # a new record, or one from 0.49: what its earlier tries say, written once
+            changes[_REACHED] = _may_have_reached(rec)
+        if not rec.get(_SOCKET):  # a record written before the socket was on it
+            changes[_SOCKET] = self._socket
         if all(rec.get(k) == v for k, v in changes.items()):
             return
         self._store.update_if(rr.AGENT_RUN_RECORDS, rec["id"], {_AGENT_RUN_ID: None}, changes)
@@ -349,8 +523,12 @@ class RunAgentActor:
     def _submit(
         self, rec: Mapping[str, Any], plan: _Plan, sent_deadline: str, context: InvocationContext
     ) -> InvocationResult:
+        client = self.client_for(rec)  # the attempt's socket, whatever the document says now
+        not_sent = self._connect(client, rec, plan)
+        if not_sent is not None:
+            return not_sent
         try:
-            done = self.client.submit(
+            done = client.submit(
                 self.agent_id,
                 self.harness,
                 plan.checkout,
@@ -361,22 +539,16 @@ class RunAgentActor:
                 caller_ref=plan.caller_ref,
             )
         except CoreUnavailable as exc:
-            if exc.idempotency_key is None:
-                # the version check failed before any submit was sent: nothing is on record
-                # at the core under the key, so the repeat may send a new deadline
-                self._store.update_if(
-                    rr.AGENT_RUN_RECORDS, rec["id"], {_AGENT_RUN_ID: None}, {_DEADLINE: None}
-                )
-            return core_unreachable()  # the outcome is unknown: ask again with the same key
+            # the outcome is unknown: ask again with the same key
+            reached = getattr(exc, MAY_HAVE_REACHED, True)
+            return self._try_blocked(rec, UNANSWERED_TRY if reached else UNREACHABLE_TRY, reached)
         except CoreRefused as exc:
-            return self._refused(rec, plan, exc)
-        except IncompatibleVersion as exc:
-            return self._not_submitted(rec, map_submit_error(_error_body(_INCOMPATIBLE, str(exc))))
-        except BadAnswer:
-            return self._not_submitted(rec, map_submit_error(None))
+            return self._refused(rec, plan, exc, sent=True)
+        except BadAnswer:  # (IncompatibleVersion comes only from the version read above)
+            return self._lost_answer(rec, OUTSIDE_CONTRACT_TRY)
         run_id = done.run.get("id")
         if not isinstance(run_id, str) or not run_id:
-            return self._not_submitted(rec, map_submit_error(None))
+            return self._lost_answer(rec, OUTSIDE_CONTRACT_TRY)
         # The token file first, then the run id: a node that dies between the two leaves a
         # record with no run id, so the step's repeat of this attempt replays the key, finds
         # the same run and sets its id, and the token is already kept. The other order would
@@ -400,6 +572,72 @@ class RunAgentActor:
             )
         return InvocationResult.accepted()
 
+    def _connect(
+        self, client: ControlClient, rec: Mapping[str, Any], plan: _Plan
+    ) -> InvocationResult | None:
+        """The version read before the submit; the step's result when it fails (no submit is
+        sent then, so no try of it reached the core), else ``None``."""
+        try:
+            client.connect()
+        except CoreUnavailable:
+            return self._try_blocked(rec, UNREACHABLE_TRY, False)
+        except CoreRefused as exc:
+            return self._refused(rec, plan, exc, sent=False)
+        except IncompatibleVersion as exc:
+            return self._incompatible(rec, exc)
+        except BadAnswer:  # the version answer did not fit the contract: nothing was sent
+            return self._not_submitted(rec, map_submit_error(None))
+        return None
+
+    def _try_blocked(
+        self,
+        rec: Mapping[str, Any],
+        kind: str,
+        reached: bool,
+        result: InvocationResult | None = None,
+    ) -> InvocationResult:
+        """Note on the record how a try that leaves the step blocked ended, and whether any
+        try of the attempt may have reached the core; answer ``blocked``.
+
+        ``rec`` is the record as read before this try, so it says what the earlier tries did
+        (a try whose node died mid-send counts as reached). The flag is only ever written
+        true, never false: once a try may have reached the core it stays so, whatever an
+        older read of the record said. The first run deadline stays on the record, so the
+        repeat sends the identical request and the attempt ends when that deadline passes
+        (:meth:`_attempt_ended`). Only a try the core answered without recording the key
+        (``limit_reached``, ``admission_held``), while the store still says no try may have
+        reached the core, lets the repeat send a new deadline.
+        """
+        reached_any = _may_have_reached(rec) or reached
+        changes: dict[str, Any] = {_SENDING: False, _LAST_TRY: kind}
+        if reached_any:
+            changes[_REACHED] = True
+        self._store.update_if(rr.AGENT_RUN_RECORDS, rec["id"], {_AGENT_RUN_ID: None}, changes)
+        if kind == HELD_TRY and not reached_any:
+            self._store.update_if(
+                rr.AGENT_RUN_RECORDS,
+                rec["id"],
+                {_AGENT_RUN_ID: None, _REACHED: False},  # not if a try was noted meanwhile
+                {_DEADLINE: None},
+            )
+        return result if result is not None else core_unreachable()
+
+    def _lost_answer(self, rec: Mapping[str, Any], kind: str) -> InvocationResult:
+        """A submit answered with something that is not the contract's, or ``internal``: the
+        core may have made the run, so it is a lost answer, never a refusal. The same attempt
+        asks again with the same key; the core's replay names the run and the record learns
+        its id (a replay has no token: the cancel hook then cancels as the socket's owner)."""
+        log.warning("the core's answer to a submit was %s; the step asks again", kind)
+        return self._try_blocked(
+            rec,
+            kind,
+            True,
+            InvocationResult.blocked(f"{_EXPIRED[kind]}; the step asks again with the same key"),
+        )
+
+    def _incompatible(self, rec: Mapping[str, Any], exc: IncompatibleVersion) -> InvocationResult:
+        return self._not_submitted(rec, map_submit_error(_error_body(_INCOMPATIBLE, str(exc))))
+
     def _keep_token(self, run_id: str, token: str) -> None:
         try:
             self.tokens.save(run_id, token)
@@ -412,13 +650,20 @@ class RunAgentActor:
                 type(exc).__name__,
             )
 
-    def _refused(self, rec: Mapping[str, Any], plan: _Plan, exc: CoreRefused) -> InvocationResult:
+    def _refused(
+        self, rec: Mapping[str, Any], plan: _Plan, exc: CoreRefused, *, sent: bool
+    ) -> InvocationResult:
+        if sent and (exc.code == _INTERNAL or exc.code not in _CONTRACT_CODES):
+            # after the submit was sent: the core may have made the run (a run that was
+            # durable but whose answer failed is ``internal``), so it is a lost answer
+            return self._lost_answer(rec, _LOST_KINDS.get(exc.code, OUTSIDE_CONTRACT_TRY))
         if exc.code == "invalid" and exc.detail.get("field") == BASE_COMMIT_FIELD:
             return self._not_submitted(
                 rec,
                 InvocationResult.failed(
                     f"base_commit_missing: the commit {plan.base_commit} is not in the "
-                    f"checkout {plan.checkout}; nothing fetches it and no run was created",
+                    f"checkout {plan.checkout}; nothing fetches it and this submit created "
+                    "no run",
                     retryable=False,
                 ),
             )
@@ -436,16 +681,19 @@ class RunAgentActor:
             return result
         if result.outcome == FAILED:
             return self._not_submitted(rec, result)
-        if exc.code in SUBMIT_BLOCKED - _KEEP_DEADLINE:
-            # nothing was recorded at the core under the key: the repeat may send a new deadline
-            self._store.update_if(
-                rr.AGENT_RUN_RECORDS, rec["id"], {_AGENT_RUN_ID: None}, {_DEADLINE: None}
-            )
-        return result
+        if exc.code in _NO_RUN_MADE:
+            return self._try_blocked(rec, HELD_TRY, False, result)
+        return self._try_blocked(rec, UNAVAILABLE_TRY, sent, result)
 
     def _not_submitted(self, rec: Mapping[str, Any], result: InvocationResult) -> InvocationResult:
-        rr.mark_terminal(self._store, rec["id"], NOT_SUBMITTED)
-        return result
+        """The step's failure for a final refusal, and the record closed: :data:`NOT_SUBMITTED`
+        when no try of the attempt may have reached the core (``rec`` is the record as read
+        before this try), else :data:`ABANDONED`, with the message saying a run may exist."""
+        if not _may_have_reached(rec):
+            rr.mark_terminal(self._store, rec["id"], NOT_SUBMITTED)
+            return result
+        rr.mark_terminal(self._store, rec["id"], ABANDONED, only_without_run=True)
+        return InvocationResult.failed(f"{result.error}; {_MAY_EXIST}", retryable=result.retryable)
 
     # ------------------------------------------------------- for the node hooks
 
@@ -493,6 +741,47 @@ _REFUSED = "refused:"
 def _refused_state(code: str) -> str:
     """A record's final state, or a cancel's answer, for a refusal by the core."""
     return f"{_REFUSED}{code}"
+
+
+def _may_have_reached(rec: Mapping[str, Any]) -> bool:
+    """Whether any try of the record's attempt may have reached the core: one noted so, or one
+    being sent (its node may have died mid-send). A record with no flag (written by 0.49, or
+    by this version before its first send) counts as reached unless it is certain no send
+    happened: both versions write ``step_key`` before the first send, and 0.49 could clear
+    the deadline after a lost answer, so the deadline proves nothing."""
+    flag = rec.get(_REACHED)
+    if flag is True or rec.get(_SENDING) is True:
+        return True
+    if isinstance(flag, bool):
+        return False
+    return rec.get(_STEP_KEY) is not None
+
+
+@dataclass
+class _Progress:
+    """How far one ``invoke`` got: whether a try of its attempt may have reached the core.
+    True until the record is read (a repeat's earlier try may have), then what the record
+    says, and true again from the moment a try is about to be sent."""
+
+    may_have_reached: bool = True
+
+
+def _attempt_failed(rec: Mapping[str, Any], plan: _Plan, why: str) -> InvocationResult:
+    """An attempt that ends with no run id, by the rule for an outcome culture-rules cannot
+    know: retryable when no try of it can have reached the core (no run exists, the next
+    attempt submits with a new key and a new deadline); otherwise a run may exist, so the
+    step is retried only when it is declared idempotent (:func:`unknown_outcome`)."""
+    if not _may_have_reached(rec):
+        return InvocationResult.failed(
+            f"{why}; no try of this attempt reached the core, so no run exists and the next "
+            "attempt may submit",
+            retryable=True,
+        )
+    return unknown_outcome(
+        f"{why}; a try of this attempt may have reached the core, so a run may exist and "
+        "the outcome is unknown",
+        idempotent=plan.idempotent,
+    )
 
 
 def _address(input: Mapping[str, Any], config: Mapping[str, Any], name: str) -> Any:

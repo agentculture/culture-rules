@@ -148,6 +148,22 @@ export interface Actor {
   enabled?: boolean;
 }
 
+/**
+ * The culture-agents run a step dispatched through the run-agent actor: the record of its
+ * latest attempt, joined onto the step by `GET /runs/{id}` (server/run_view.py). Never a token.
+ */
+export interface AgentRunRecord {
+  /** The core's run id; null while the submit has no answer that names the run. */
+  agent_run_id: string | null;
+  /** The record's status: `submitting`, `submitted` or `terminal`. */
+  status: string;
+  /** Once terminal: the run's end (`succeeded`, `failed`, …) or why there is none (`not_submitted`, `abandoned`). */
+  terminal_state: string | null;
+  machine?: string | null;
+  actor?: string | null;
+  attempt?: number | null;
+}
+
 /** One step's persisted state inside a run document. */
 export interface RunStepState {
   key: string;
@@ -159,6 +175,8 @@ export interface RunStepState {
   inputs?: Record<string, unknown> | null;
   outputs?: Record<string, unknown> | null;
   error?: unknown;
+  /** Only on a step that dispatched a culture-agents run. */
+  agent_run?: AgentRunRecord | null;
 }
 
 /** `GET /runs/{id}`: the persisted run document. */

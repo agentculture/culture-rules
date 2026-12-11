@@ -52,6 +52,7 @@ import {
 import {
   INPUTS_NODE,
   OUTPUTS_NODE,
+  agentRunSteps,
   connectionProblem,
   bundleEdges,
   bundleHandle,
@@ -198,15 +199,18 @@ function CanvasInner(props: Readonly<CanvasProps>) {
   const slots = useMemo(() => machineColors(machines.map((m) => m.name)), [machines]);
   const ctx = useMemo(() => ({ machines, actors }), [machines, actors]);
 
-  // Layout on load and whenever the set of steps changes; drags are kept otherwise.
-  const shape = `${workflow.id}|${(workflow.steps ?? []).map((s) => s.id).join(",")}`;
-  const [positions, setPositions] = useState<Positions>(() => columnLayout(workflow));
+  // Layout on load and whenever the set of steps, or of cards with an agent run line (taller),
+  // changes; drags are kept otherwise.
+  const agentKey = [...agentRunSteps(overlay)].sort((a, b) => a.localeCompare(b)).join(",");
+  const agentRuns = useMemo(() => new Set(agentKey ? agentKey.split(",") : []), [agentKey]);
+  const shape = `${workflow.id}|${(workflow.steps ?? []).map((s) => s.id).join(",")}|${agentKey}`;
+  const [positions, setPositions] = useState<Positions>(() => columnLayout(workflow, agentRuns));
   useEffect(() => {
     let live = true;
-    setPositions(columnLayout(workflow));
+    setPositions(columnLayout(workflow, agentRuns));
     // `void` is honest here: layoutWorkflow never rejects (an ELK failure resolves to the
     // column layout already shown), and the callback only sets state.
-    void layoutWorkflow(workflow).then((p) => {
+    void layoutWorkflow(workflow, agentRuns).then((p) => {
       if (live) setPositions(p);
     });
     return () => {
@@ -220,7 +224,7 @@ function CanvasInner(props: Readonly<CanvasProps>) {
   // While a wire is dragged, the card under the pointer (not the one it left) expands, so
   // the drop lands on a real port. React Flow reports the pointer in canvas pixels.
   const transform = useStore((s) => s.transform);
-  const estimates = useMemo(() => nodeHeights(workflow), [workflow]);
+  const estimates = useMemo(() => nodeHeights(workflow, {}, null, agentRuns), [workflow, agentRuns]);
   const dropTarget = useConnection((c) => {
     if (!c.inProgress) return null;
     const [tx, ty, scale] = transform;
@@ -328,7 +332,7 @@ function CanvasInner(props: Readonly<CanvasProps>) {
   // Each card's real height: its port count, or what React Flow measured if taller. Keyed
   // as a string so a selection (a new nodes array, same sizes) never re-centres the canvas.
   // The selected card is counted at its expanded height straight away, before it is measured.
-  const heightKey = JSON.stringify(nodeHeights(workflow, measuredHeights(nodes), selected));
+  const heightKey = JSON.stringify(nodeHeights(workflow, measuredHeights(nodes), selected, agentRuns));
   const bounds = useMemo(
     () => canvasBounds(positions, JSON.parse(heightKey) as Record<string, number>),
     [positions, heightKey],

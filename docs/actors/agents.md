@@ -93,7 +93,7 @@ Create it as an admin, before any workflow names it. Every parameter:
 | `harness` | yes | the harness id the core runs (`claude-code`, `opencode`, or `stub` for tests) |
 | `checkouts` | yes | map from **clone URL** to the **checkout path on the core's machine**; the lookup is an exact string match (a trailing slash or `.git` is a different URL) |
 | `caller` | yes | the node's one agent principal: the mesh id the core records as the run's owner. A label, not a proof: the core does not authenticate it, and whoever may edit the actor chooses it |
-| `socket_path` | no | the core's control socket, when it is not at the default places above. A run already submitted keeps the socket its submit went to: an edit here applies to later submits only |
+| `socket_path` | no | the core's control socket, when it is not at the default places above. A step attempt keeps the socket of its first try: its repeats, and its run's reads and cancel, go there. An edit here applies from the step's next attempt |
 
 `agent_id` and `caller` must be mesh ids (`<node>-<agent>`, lowercase) and
 `harness` a harness id (lowercase words joined by `-`), as the control API
@@ -106,7 +106,9 @@ And one field of the actor itself:
   serve it (`thor` here). An actor with no machine runs on any node, and a node
   running code from before this actor would build a *colleague* actor from the
   same document. Only a pin keeps it on a node that knows the kind. A node on
-  another machine leaves the actor and its runs alone.
+  another machine leaves the actor and its runs alone. A move to another
+  machine applies from the step's next attempt: an attempt keeps the machine
+  of its first try (see [Refusals and outages](#refusals-and-outages)).
 
 All four of `agent_id`, `harness`, `checkouts` and `caller` are required once
 one is present; a document with only some is refused.
@@ -174,8 +176,11 @@ Its **config**:
 - `require_commit: true` makes a run that succeeded with **no commit** fail the
   step (`no_commit`, not retried). It must be true or false.
 - `idempotent: true` is the mark that lets the step's retry policy run again
-  after a run that ended `unknown` (see the table below). Leave it off unless
-  running the task twice is harmless.
+  when the outcome is unknown: after a run that ended `unknown` (see the table
+  below), and after an attempt that ended with no run id while a try of its
+  submit may have reached the core (see
+  [Refusals and outages](#refusals-and-outages)). Leave it off unless running
+  the task twice is harmless.
 
 Settings the step **refuses**: `model`, `sandbox`, `mode` and `working_path`,
 whether on the input or in the config. They are the core's operator
@@ -288,8 +293,12 @@ deadline is its start plus `timeout_s`. The margin lets the run end
 `timed_out` at the core, and that state reach the step, before the step times
 out itself. A step with **less than 60 seconds left is refused before any
 submit** (not retried, nothing created at the core): a run needs that margin to
-reach its end in time. The deadline is sent once per attempt; a repeat of the
-same attempt sends the identical request, so the core replays the first run.
+reach its end in time. The deadline is fixed by the attempt's first try and
+kept on its record; a repeat of the same attempt sends the identical request,
+so the core replays the first run. When that deadline passes while the step is
+still blocked, the attempt ends (see
+[Refusals and outages](#refusals-and-outages)); the next attempt, if the
+step's retry policy has one left, has a deadline of its own.
 
 ## Refusals and outages
 
@@ -297,15 +306,73 @@ At submit time (the step has just asked the core to run):
 
 | What happened | The step |
 |---|---|
-| `limit_reached`, `admission_held`, `unavailable` | **blocked**: no attempt is used, asked again later |
-| the core does not answer | **blocked**, asked again with the same idempotency key |
+| `limit_reached`, `admission_held` | **blocked**: no attempt is used, asked again later. The core recorded nothing under the key, so when no earlier try of the attempt may have reached the core the repeat sends a new run deadline; otherwise it keeps the first one (the key may be on record from that earlier try). The engine's queue bound (twice `timeout_s`) then applies: past it the step fails `queue_timeout`, not retried |
+| `unavailable`, or the core does not answer | **blocked**, asked again with the same idempotency key and the same run deadline |
+| an answer that is not the contract's (a body that is not an object, a submit answer with no run or no run id, an error with no typed body, a typed error whose code the contract does not list), or `internal`, after the submit was sent | **blocked**, as a lost answer: the core may have made the run (`internal` can come after the run was made), so the same attempt asks again with the same key, the core's replay names the run and the record learns its id. A replay has no token, so the run is cancelled as the socket's owner |
 | `denied` (no allow-list entry) | fails, not retried |
 | `invalid` (for example a bad field) | fails, not retried |
 | `invalid` on `/base_commit` | fails `base_commit_missing`, not retried; the commit is not in the checkout |
-| `unsupported`, `not_found`, `conflict`, `internal` | fails, not retried |
+| `unsupported`, `not_found`, `conflict` | fails, not retried |
+| `internal` at the version read, before any submit | fails, not retried |
 | `incompatible_version` (a 4.1 core) | fails, not retried |
-| an answer that is not the contract's | fails, not retried |
 | before any submit: a setting the step may not set, a URL with no checkout, a `head_sha` that is not a full commit id, no instruction, a task over the limit, less than 60 seconds left | fails, not retried; nothing is submitted |
+
+A refusal that fails the step (`denied`, `invalid`, `unsupported`,
+`incompatible_version`, a version answer outside the contract) closes the
+attempt's record `not_submitted` only when no try of the attempt may have reached
+the core. When an earlier try may have (its answer was lost, for example), a run
+may exist from it: the record is closed `abandoned`, and the step's message ends
+with "a try of this attempt may have reached the core earlier, so a run may exist;
+it ends by its own deadline".
+
+A **store error** once a try of the attempt may have reached the core (a send was
+attempted, or the record says an earlier try may have) never fails or retries the
+step: writing the run id, noting how a try ended, closing a refused record, the
+`conflict` branch, or reading the record on a repeat leave the step **blocked**
+(message `store_error:`), and the same attempt asks again with the same key. A new
+attempt would send a new key and the core would make a second run. A store error
+while no try can have reached the core is reported to the engine as before (no
+acknowledgement, retried by the step's policy); nothing was submitted.
+
+A blocked attempt **ends** when a repeat finds one of these; nothing is
+submitted again:
+
+| What the repeat finds | Message starts with |
+|---|---|
+| the run deadline of the attempt's first try has passed (the step was blocked for about its `timeout_s` less a minute) | how its last try ended: `core_unreachable:`, `unanswered:`, `unavailable:`, `bad_answer:` or `internal:` |
+| the actor is now pinned to another machine than the attempt's first try | `moved:` |
+
+Such an end follows one rule, the rule for an unknown outcome:
+
+- if **no try of the attempt can have reached the core** (each try met a
+  missing socket or a refused connection, or failed at the version read before
+  any submit was sent), no run exists: the step fails **retryable**, and its
+  retry policy starts a new attempt with a new idempotency key and a new run
+  deadline (on the actor's machine and socket as they are then);
+- if **any try may have reached the core** (it was sent and its answer was
+  lost, the core answered `unavailable` or `internal`, or it answered outside the
+  contract), a run may exist and its id is not known: the step is retried only
+  when it is declared `config.idempotent: true`; otherwise it fails, not retried.
+
+Whether a try may have reached the core is kept on the attempt's record, so the
+decision is the same after a restart of the node: `submit_sending` is true from
+just before a try is sent until how it ended is noted (a node that dies mid-send
+leaves a record that counts as reached), `submit_may_have_reached` says whether a
+try that ended may have reached the core, and `submit_last_try` how the last
+blocked try ended. `submit_may_have_reached` is written false before the first
+send and only ever written true after that: once true, it stays true. A record
+written by 0.49 has no such field; it counts as reached when it holds a
+`step_key` (0.49 wrote it before each send, and could clear the deadline after a
+lost answer, so the deadline proves nothing), and as never reached otherwise.
+
+A move to another machine is handled by the machine that finds it: when no try
+of the attempt may have reached the core, that machine closes the record
+`not_submitted` at once (no run can exist), so nothing is left open on a machine
+whose node may never run again. When a try may have, the record stays open for
+the node of its first machine, which closes it as `abandoned` once the attempt
+is over. An attempt whose record already names its run is not ended by a move:
+the first machine's node reads that run, delivers its end to the step, or
+cancels it when the attempt is over.
 
 While the step waits (the node reads the run each cycle):
 
@@ -335,8 +402,8 @@ which are not a run's state:
 
 | `terminal_state` | Run id | Meaning |
 |---|---|---|
-| `not_submitted` | none | the core refused the submit (`denied` by the allow-list, `invalid`, a commit the checkout does not have, an incompatible version), or answered outside the contract. After a refusal no run was started; after an answer outside the contract the core may hold a run that is not tracked |
-| `abandoned` | none | the attempt ended while its record named no run: the submit was never answered, the core said wait until the attempt was over, or the run id could not be stored. A run the core may hold for it ends by its deadline |
+| `not_submitted` | none | no run was started, and no try of the attempt may have reached the core: the core refused the submit (`denied` by the allow-list, `invalid`, a commit the checkout does not have, an incompatible version, or a version answer outside the contract), the attempt's first run deadline passed, or the actor moved to another machine |
+| `abandoned` | none | the attempt ended while its record named no run and a try of it may have reached the core: its answers stayed lost, `unavailable`, `internal` or outside the contract until its run deadline, the core said wait until the attempt was over, the run id could not be stored, the actor moved to another machine, or the core refused a later try for good (`denied`, `invalid`, `unsupported`, an incompatible version). A run the core may hold for it ends by its deadline, which has passed or is close |
 | `refused:<code>` | yes | the core refused the read of the run, for example `refused:not_found` when the run's directory was removed |
 | `unrecognised` | yes | the result carried no state |
 
@@ -347,6 +414,17 @@ for the clone URL) has no record, so no `agent_run` at all.
 A step that is blocked because the core did not answer, or said wait, shows
 `status` `submitting` with no run id and no `terminal_state`: nothing is over,
 and the step asks again.
+
+The editor shows the same on the run's canvas (open a run of the workflow in
+the Detailed view): under the step's "waiting on thor" line, the card says
+**agent run** with the run id as monospace text that selects whole on a click,
+and the record's status (`submitted`, or `terminal · <terminal_state>`). Before
+the core named the run it says "submitting, no run id yet". A loop has one card:
+it shows the run of its body's latest iteration that started one, labelled with
+how many its iterations started (**agent run 3 of 3**); the earlier iterations'
+runs are in `GET /runs/{id}` (each iteration's key, such as `loop[0]/work`). A
+card with the line is laid out taller, so a wrapped run id never covers the card
+below it.
 
 With the run id, the operator uses the `agents` CLI on the core's machine:
 
@@ -384,7 +462,13 @@ never on a replay. The node keeps it in a file:
   an error message, the audit log, an API answer or a step's output.
 - it is removed when the run is terminal. A **sweep** each cycle also removes a
   token file older than one hour that no open record names. Nothing is swept
-  while any open record has no run id yet.
+  while an open record of the node's own machine has no run id yet (its submit
+  may have kept a token the record does not name yet). Another machine's open
+  record does not hold the sweep back: a token file is only saved by a submit on
+  the record's own machine, and a repeat on another machine submits nothing. This
+  assumes each machine has its own state directory; a state directory shared
+  between machines (for example a home directory on a network file system) is
+  not supported.
 - a lost token is lost: the run is still found by its key, and the node cancels
   it as the socket's owner. The token file is the one place to protect. It lives
   on the pinned machine, which is the same machine as the core.
@@ -409,12 +493,18 @@ of its machine each cycle. Nothing is held only in memory.
 
 Limits an operator must know:
 
-- A store write that **fails right after the core created a run** leaves the
-  step blocked: it asks again as the same attempt with the same key, the core
-  answers with the same run, and its id is recorded then. No second run.
-- A submit answered with something that is **not the contract's** fails the
-  step, not retried. If the core did create a run, it is not tracked and ends
-  by its own deadline.
+- A store error **once a try may have reached the core** (right after the core
+  created a run, while noting how a try ended, while closing a refused record,
+  or reading the record on a repeat) leaves the step blocked: it asks again as
+  the same attempt with the same key, the core answers with the same run, and
+  its id is recorded then. No second run.
+- A submit answered with something that is **not the contract's**, or with
+  **`internal`**, after it was sent is treated as a lost answer: the step stays
+  blocked and asks again with the same key, and the core's replay names the
+  run. If the answers stay so until the attempt's run deadline, the step fails
+  with a message saying so (`bad_answer:` or `internal:`), retried only when it
+  is declared idempotent; a run the core holds for it then ends by its deadline,
+  which has passed.
 - With a core that is **slow to answer**, each of the two stages (read and
   deliver; cancel) starts no further record after 20 seconds in a cycle and
   goes on from there in the next. The record in hand is finished first, so a
@@ -423,23 +513,34 @@ Limits an operator must know:
   and the actor or the inputs changed since) fails the step, not retried; the
   node then cancels the run the core holds under the key.
 - A step that stays **blocked until the run deadline it first sent has passed**
-  (the core down for about the step's timeout less a minute) fails, not
-  retried: the repeat must send the identical request and that deadline is over.
-- A record whose **actor was deleted, disabled or pinned elsewhere** is left
-  alone: its step ends by its own deadline and its run by the run's.
+  (the core down for about the step's timeout less a minute) ends that attempt
+  at its next repeat (within about a minute: blocked repeats back off from 5 to
+  60 seconds). A core that was never reached (no socket, connection refused)
+  makes it retryable, so the step's retry policy starts a new attempt with a new
+  key and a new deadline; a core that may have seen a submit makes it retryable
+  only for an idempotent step. With no attempt left, the step fails.
+- A record whose **actor was deleted, disabled or unpinned** is left alone: its
+  step ends by its own deadline and its run by the run's. A record whose actor
+  was **pinned to another machine** since is still read, delivered, cancelled
+  and closed by the node of the record's machine, where its token file and its
+  socket are.
 - A record with **no run id** whose attempt is over (the submit never answered)
   is closed as `abandoned`; a run the core may hold for it ends by its deadline.
   A step that is blocked (the core did not answer, or said wait) is not over:
   its record stays open and the step asks again with the same key.
-- A step that is **blocked before its submit was answered** asks again with the
-  actor document as it is then. When the actor was **pinned to another machine**
-  meanwhile, the repeat goes to that machine's core while the record still
-  names the first machine: no node then reads or cancels that run, and it ends
-  by its own deadline. When only its **`socket_path` was edited**, the repeat's
-  run is tracked on the new socket as usual; a run the first, unanswered submit
-  may have made on the old core is not tracked and ends by its deadline. Do not
-  edit an actor's machine or socket while one of its steps is blocked.
-- A step in a loop shows the record of **its own iteration**, latest attempt.
+- A step that is **blocked before its submit was answered** keeps the machine
+  and socket of its attempt's first try. After an edit of the actor's
+  **`socket_path`**, the repeat still goes to the first socket, with the same
+  key, so the core that may have made the run replays it. After the actor was
+  **pinned to another machine**, the repeat on the new machine submits nothing:
+  the attempt fails `moved:` (retryable when no try reached the core, otherwise
+  only when idempotent). With no try that may have reached the core, the new
+  machine closes the record `not_submitted` there; otherwise the first machine's
+  node closes it. The next attempt runs on the new machine with a record of its
+  own.
+- A step in a loop shows the record of **its own iteration**, latest attempt, in
+  `GET /runs/{id}`; the loop's card on the canvas shows the latest iteration's
+  run and how many there were.
 - Neither the node nor a step steers, answers or supervises a run.
 
 ## Run branches stay until you remove them

@@ -21,6 +21,7 @@ import {
   type Port,
   type PortType,
   type RunDoc,
+  type RunStepState,
   type Step,
   type WorkflowDef,
   type WorkflowEdge,
@@ -134,11 +135,28 @@ export function targetPort(wf: WorkflowDef, node: string, port: string): Port | 
   return (findStep(wf, node)?.inputs ?? []).find((p) => p.name === port);
 }
 
+/** A step's culture-agents run, as the run page shows it. */
+export interface AgentRun {
+  /** The core's run id, or null while the submit has no answer that names it. */
+  runId: string | null;
+  /** `submitting`, `submitted` or `terminal`. */
+  status: string;
+  /** Once terminal, the run's end (or `not_submitted` / `abandoned` when there is no run). */
+  terminalState: string | null;
+  /**
+   * On a loop's card: the loop's body steps dispatched `count` runs over its iterations, and
+   * this one is the latest (of `iteration`, 0-based). Absent on a top-level step.
+   */
+  loop?: { count: number; iteration: number } | null;
+}
+
 export interface StepRun {
   status: string;
   host: string | null;
   attempt: number;
   error: string | null;
+  /** Only on a step that dispatched a culture-agents run. */
+  agentRun?: AgentRun | null;
 }
 
 export type RunOverlay = Map<string, StepRun>;
@@ -150,7 +168,38 @@ function errorText(error: unknown): string | null {
   return JSON.stringify(error);
 }
 
-/** Each top-level step's persisted state, keyed by step id (loop bodies and the action excluded). */
+const text = (value: unknown): string | null => (typeof value === "string" && value ? value : null);
+
+/** The step's culture-agents run from its `agent_run` record, or null when it has none. */
+export function agentRunOf(st: Pick<RunStepState, "agent_run">): AgentRun | null {
+  const rec = st.agent_run;
+  if (!rec || typeof rec !== "object") return null;
+  return {
+    runId: text(rec.agent_run_id),
+    status: text(rec.status) ?? "unknown",
+    terminalState: text(rec.terminal_state),
+  };
+}
+
+/** The agent run line's label: `agent run`, or on a loop's card `agent run 3 of 3` (the latest). */
+export function agentRunLabel(agent: AgentRun): string {
+  return agent.loop ? `agent run ${agent.loop.count} of ${agent.loop.count}` : "agent run";
+}
+
+/** The agent run's state in words: `submitted`, `terminal · succeeded`, or that no id came yet. */
+export function agentRunWords(agent: AgentRun): string {
+  if (agent.status === "terminal") {
+    return agent.terminalState ? `terminal · ${agent.terminalState}` : "terminal";
+  }
+  if (agent.status === "submitting" && agent.runId === null) return "submitting, no run id yet";
+  return agent.status;
+}
+
+/**
+ * Each top-level step's persisted state, keyed by step id (loop bodies and the action excluded).
+ * A loop's card carries the culture-agents run of its body's latest iteration that dispatched
+ * one, with how many its iterations dispatched (`loopAgentRuns`).
+ */
 export function runOverlay(run: RunDoc): RunOverlay {
   const overlay: RunOverlay = new Map();
   for (const st of run.steps ?? []) {
@@ -160,9 +209,49 @@ export function runOverlay(run: RunDoc): RunOverlay {
       host: st.host ?? null,
       attempt: st.attempt ?? 0,
       error: errorText(st.error),
+      agentRun: agentRunOf(st),
     });
   }
+  for (const [parent, agentRun] of loopAgentRuns(run.steps ?? [])) {
+    const card = overlay.get(parent);
+    if (card) overlay.set(parent, { ...card, agentRun });
+  }
   return overlay;
+}
+
+/** A body step state's loop (`{parent, iteration}`), or null for a top-level step. */
+function loopOf(st: RunStepState): { parent: string; iteration: number } | null {
+  const loop = st.loop as { parent?: unknown; iteration?: unknown } | null | undefined;
+  if (!loop || typeof loop !== "object") return null;
+  const { parent, iteration } = loop;
+  return typeof parent === "string" && typeof iteration === "number" ? { parent, iteration } : null;
+}
+
+/**
+ * Per loop step id, the culture-agents run its body steps dispatched in the latest iteration
+ * (the last such state in run order when several did), counted over every iteration, so the
+ * loop's one card says "agent run 3 of 3" and no run is dropped without saying so.
+ */
+export function loopAgentRuns(steps: readonly RunStepState[]): Map<string, AgentRun> {
+  const found = new Map<string, AgentRun & { loop: { count: number; iteration: number } }>();
+  for (const st of steps) {
+    const loop = loopOf(st);
+    const agent = loop ? agentRunOf(st) : null;
+    if (!loop || !agent) continue;
+    const seen = found.get(loop.parent);
+    const count = (seen?.loop.count ?? 0) + 1;
+    const latest = !seen || loop.iteration >= seen.loop.iteration;
+    const shown = latest ? { ...agent, loop: { count, iteration: loop.iteration } } : seen;
+    found.set(loop.parent, { ...shown, loop: { ...shown.loop, count } });
+  }
+  return found;
+}
+
+/** The ids of the cards that show a culture-agents run line, for the layout's room. */
+export function agentRunSteps(overlay: RunOverlay | null | undefined): Set<string> {
+  const out = new Set<string>();
+  for (const [id, run] of overlay ?? []) if (run.agentRun) out.add(id);
+  return out;
 }
 
 export interface GraphEdge {
