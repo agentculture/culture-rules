@@ -265,6 +265,17 @@ A failed step keeps no outputs, so **for a failed run the branch and commit ids
 are in the error message** (`...; branch runs/<id>, commits <ids>`), not in the
 outputs.
 
+### In a loop
+
+A `for_each` loop gives each body step the current item as an input named
+`item`. The actor reads the instruction only from `instruction`, `prompt`,
+`task` or `text`, so an item is not the instruction by itself: give the loop an
+`instruction` input (the same text for every iteration) and declare `item` as an
+input of the body step. The item then reaches the agent in the JSON block of the
+other inputs, after the instruction. Each iteration is its own culture-agents
+run with its own branch. An instruction that differs per item with no shared
+text is not built (planned).
+
 ## The deadline
 
 The run's deadline is **the step's deadline less 60 seconds**
@@ -311,7 +322,21 @@ While a step waits, a read of the workflow run through the API
 (`culture-rules runs show <workflow run id>`, or `GET /runs/{id}`) carries
 `agent_run` on that step: the run id, its `status` (`submitting`, `submitted` or
 `terminal`), `terminal_state`, the `machine`, the `actor` and the `attempt`. A
-loop step shows the latest attempt's record. The run token is never in it.
+step inside a loop carries the record of its own iteration (its key, such as
+`loop[0]/work`), latest attempt. The run token is never in it.
+
+`terminal_state` is the run's state at the core (`succeeded`, `failed`,
+`timed_out`, `cancelled`, `unanswered`, `unknown`), or one of two values that
+are not a run's state and come with no run id:
+
+| `terminal_state` | Meaning |
+|---|---|
+| `not_submitted` | the step was refused before a run existed (a short commit id, no checkout for the clone URL, `denied` by the allow-list); no run was started |
+| `abandoned` | the step's attempt ended before the core answered the submit; the record is closed, and a run the core may hold for it ends by its deadline |
+
+A step that is blocked because the core did not answer shows `status`
+`submitting` with no run id and no `terminal_state`: nothing is over, and the
+step asks again.
 
 With the run id, the operator uses the `agents` CLI on the core's machine:
 
@@ -396,7 +421,13 @@ Limits an operator must know:
   is closed as `abandoned`; a run the core may hold for it ends by its deadline.
   A step that is blocked (the core did not answer, or said wait) is not over:
   its record stays open and the step asks again with the same key.
-- Loop steps show the **latest attempt's** record in `agent_run`.
+- A step that is **blocked before its submit was answered** asks again with the
+  actor document as it is then. When the actor was pinned to another machine or
+  its `socket_path` was edited meanwhile, the repeat can go to another core
+  while the record still names the first machine: no node then reads or cancels
+  that run, and it ends by its own deadline. Do not edit an actor's machine or
+  socket while one of its steps is blocked.
+- A step in a loop shows the record of **its own iteration**, latest attempt.
 - Neither the node nor a step steers, answers or supervises a run.
 
 ## Run branches stay until you remove them
@@ -460,6 +491,8 @@ echo $! > "$STUB/core.pid"; sleep 3; cat "$STUB/core.err"
 ```
 
 `core.err` should say `listening on .../core.sock ... allow-list ok, 1 entries`.
+The allow-list's `repo` must be the exact directory the checkout is in: a submit
+for any other path is `denied`, and the message names the path it was asked for.
 Check the core and send it one run by hand, with the culture-agents CLI (run
 from the culture-agents checkout, `uv run agents ...`):
 
