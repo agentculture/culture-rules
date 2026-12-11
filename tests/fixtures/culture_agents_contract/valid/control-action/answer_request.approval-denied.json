@@ -1,0 +1,10 @@
+{
+  "caller": {
+    "kind": "operator",
+    "id": "thor-operator"
+  },
+  "question_id": "thor-culture-agents.qst.01JDQ5X0000000000000000002",
+  "decision": "deny",
+  "answer": "Not in this repository.",
+  "run_token": "example-run-token-for-fixtures-only-0000000"
+}

@@ -23,11 +23,14 @@ secrets, no webhook, no actor.
 | A library: culture-library, or xteink's (`service` actor) | [library.md](library.md) | nothing | `library.push` |
 | The mesh decider (`agent` actor) | [decider.md](decider.md) | nothing | `decider.assess` |
 | Any HTTP endpoint (the `params.http` policy of any actor) | [http.md](http.md) | nothing | `http.call` |
+| An agent run on culture-agents' core (`agent` actor) | [agents.md](agents.md) | nothing | an `actor_task` step |
 
 Email, web search, the model and the library are what the daily newspaper
 uses ([docs/operations/newspaper.md](../operations/newspaper.md)). The
 speech-to-text actor is what the pocket-transcribe bundle uses
 ([docs/operations/pocket-transcribe.md](../operations/pocket-transcribe.md)).
+The agent run actor is rolled out on a node as
+[docs/operations/agent-runs.md](../operations/agent-runs.md) says.
 
 ## Before you start (all guides)
 

@@ -58,6 +58,7 @@ from culture_rules.server.caching import NO_STORE, NoStoreByDefault
 from culture_rules.server.model_actors import register_model_actors as _register_model_actors
 from culture_rules.server.repos import RepoTarget, repos_from_env
 from culture_rules.server.rollouts import ROLLOUTS_COLLECTION, Rollouts
+from culture_rules.server.run_view import with_agent_runs
 from culture_rules.server.service import (
     DEFINITION_KINDS,
     Conflict,
@@ -1592,10 +1593,12 @@ def _register_runs(
         response_model=dict[str, Any],
     )
     def get_run(run_id: str):
+        """A run. A step that waits on a culture-agents run carries `agent_run` (its run id,
+        machine and record status), joined from the actor's record; read only, no token."""
         doc = store.get(RUNS_COLLECTION, run_id)
         if doc is None:
             raise NotFound(f"run {run_id!r} does not exist")
-        return doc
+        return with_agent_runs(store, doc)
 
     @app.post(
         "/runs",

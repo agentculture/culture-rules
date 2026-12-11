@@ -1,0 +1,18 @@
+{
+  "agent_id": "thor-culture-agents",
+  "harness": "claude-code",
+  "repo": "/srv/repos/demo",
+  "task": "Add a unit test for the parser's empty-input case.",
+  "caller": {
+    "kind": "operator",
+    "id": "thor-operator"
+  },
+  "caller_ref": {
+    "scheme": "culture-chat",
+    "values": {
+      "room": "#runs",
+      "thread": "t-0042",
+      "participant": "ori"
+    }
+  }
+}

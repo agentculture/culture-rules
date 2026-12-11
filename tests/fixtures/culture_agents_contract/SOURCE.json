@@ -1,0 +1,12 @@
+{
+  "contract_version": "4.2",
+  "source_repository": "culture-agents",
+  "source_path": "reference/python-client/control_client.py",
+  "source_commit": "3cb3151",
+  "source_commit_note": "on culture-agents' main (release 0.20.0)",
+  "cited_sha256": "d41d1fee2e056d8d22cc794148a18732336c29ad5aeeb4973863d8ab81c49f4f",
+  "contract_source_path": "contract/",
+  "contract_files": "schemas/ and valid/ are copied unchanged from culture-agents' contract/ and contract/fixtures/valid/",
+  "contract_commit": "3cb3151",
+  "contract_commit_note": "culture-agents commit whose contract/ directory the schemas and fixtures were copied from (main)"
+}

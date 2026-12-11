@@ -42,6 +42,21 @@ refused), ``human`` -> asks (:class:`~culture_rules.actors.human.HumanAdapter`, 
 an event emitter is configured). :meth:`ActorRouter.release` frees a LimitedActor slot for
 accepted work that finished later, marking the key done only when it completed; the
 deliver paths use the store-only :func:`culture_rules.node.completions.release_slot`.
+A third ``agent`` kind, the run-agent actor
+(:class:`~culture_rules.actors.run_agent.RunAgentActor`, a step run as a culture-agents run),
+is chosen the same way, by the stored actor's ``params``: any of ``agent_id``, ``harness``,
+``checkouts``, ``caller`` marks it (``socket_path`` is optional), so it runs beside the
+bridge and colleague actors and a workflow moves to it by naming another actor id. The rules
+(:mod:`culture_rules.model.run_agent_actor`, also checked at save): all four are required once
+one is present; ``bridge_url`` beside them is refused, never guessed; and the actor must be
+pinned to a machine (``machine``), because an actor with no machine runs on any node and a
+node running code from before this actor builds a colleague actor from the same document
+(that cannot be fixed on an old node, so the pin is mandatory). A document that breaks a rule
+is refused at dispatch too (an unpinned one saved before the rule, or written around it): the
+factory raises :class:`ActorRefused`, the router answers the step a non-retryable ``failed``
+with the rule's code, and nothing is submitted. The token files live in the default state
+directory (:func:`~culture_rules.actors.run_tokens.default_state_dir`); the node has no
+setting for another.
 Standard-library only.
 """
 
@@ -69,11 +84,27 @@ from culture_rules.engine.actorport import (
 )
 from culture_rules.engine.runs import ACTOR_UNAVAILABLE
 from culture_rules.model.actor import Actor
+from culture_rules.model.run_agent_actor import is_run_agent, run_agent_errors
 from culture_rules.store.port import StoreOps
 
-__all__ = ["ACTORS_COLLECTION", "ActorRouter", "AdapterFactory", "default_factories"]
+__all__ = [
+    "ACTORS_COLLECTION",
+    "ActorRefused",
+    "ActorRouter",
+    "AdapterFactory",
+    "default_factories",
+]
 
 ACTORS_COLLECTION = "actors"
+
+
+class ActorRefused(Exception):
+    """A factory refuses a stored actor definition; ``code`` is the step's failure code."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
 
 AdapterFactory = Callable[[Actor], ActorPort]
 """Builds the adapter for one stored actor definition."""
@@ -88,6 +119,8 @@ def default_factories(store: Any, *, emitter: Any = None) -> dict[str, AdapterFa
         """``doc`` is the raw stored document (required): the bridge adapter's security
         snapshot, never a sanitised model dump that may have dropped fields."""
         params = actor.params
+        if is_run_agent(params):
+            return run_agent(actor)
         if params.get("bridge_url"):
             return BridgeAgentActor(
                 store,
@@ -107,6 +140,24 @@ def default_factories(store: Any, *, emitter: Any = None) -> dict[str, AdapterFa
             )
         return ColleagueActor(
             repo=params.get("repo") or actor.repo, engine=params.get("engine"), model=actor.model
+        )
+
+    def run_agent(actor: Actor) -> ActorPort:
+        from culture_rules.actors.run_agent import RunAgentActor
+
+        params = actor.params
+        problems = run_agent_errors(params, actor.machine)
+        if problems:
+            path, code, message = problems[0]
+            raise ActorRefused(code, f"{path}: {message}")
+        return RunAgentActor(
+            store,
+            agent_id=params["agent_id"],
+            harness=params["harness"],
+            checkouts=params["checkouts"],
+            caller=params["caller"],
+            actor_id=actor.id,
+            socket_path=params.get("socket_path"),
         )
 
     def runner(actor: Actor) -> ActorPort:
@@ -145,7 +196,10 @@ class ActorRouter:
                 return self._action_port(ctx, params["actor"])
             return self._fallback(ctx)
         if ctx.actor:
-            limited = self.limited(ctx.actor)
+            try:
+                limited = self.limited(ctx.actor)
+            except ActorRefused as refused:
+                return _Refused(refused.code)
             if limited is not None:
                 return limited
         return self._fallback(ctx)
@@ -213,7 +267,10 @@ class ActorRouter:
         """Free ``key``'s slot on ``actor_id`` (accepted work finished); False if not limited.
 
         The key is remembered as done only for a completed result."""
-        limited = self.limited(actor_id)
+        try:
+            limited = self.limited(actor_id)
+        except ActorRefused:
+            return False
         if limited is None:
             return False
         limited.release(key, tokens=tokens_of(result), completed=result.outcome == COMPLETED)
@@ -251,3 +308,22 @@ class _Unavailable:
         context: InvocationContext,
     ) -> InvocationResult:
         return InvocationResult.failed(ACTOR_UNAVAILABLE, retryable=False)
+
+
+class _Refused:
+    """The port for a stored actor its factory refused: always fails, retrying never helps."""
+
+    supports_idempotency_key = True
+
+    def __init__(self, code: str) -> None:
+        self._code = code
+
+    def invoke(
+        self,
+        _input: Mapping[str, Any],
+        _idempotency_key: str,
+        _deadline: datetime,
+        *,
+        context: InvocationContext,
+    ) -> InvocationResult:
+        return InvocationResult.failed(self._code, retryable=False)

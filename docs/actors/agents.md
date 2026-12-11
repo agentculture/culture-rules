@@ -1,0 +1,584 @@
+# The agent run actor (a step run as a culture-agents run)
+
+A workflow step can hand its work to an agent through **culture-agents'
+control plane**. The step submits a run to the culture-agents core, waits for
+the run's terminal state, and resumes with the run's result. culture-rules
+never owns the agent's session: the run is a run of the control plane, so you
+can list, watch and cancel it there with the `agents` CLI.
+
+This guide is for the operator who configures the actor and the author who
+writes the step. It covers the prerequisites, the stored actor, the step, what
+a step receives, the deadline, what is refused, watching and cancelling, the
+token, restarts and outages, the run branches, and a walk-through against a
+stub core.
+
+**State of this feature.** It is built and tested against a fake core and
+against a real culture-agents core running its stub harness (see
+[Try it against a stub core](#try-it-against-a-stub-core)). The acceptance of
+delivery gate D4 on a real machine has **not been run**, and a real harness
+(Claude Code or OpenCode) through this actor is **NOT VERIFIED**. A real
+harness on aarch64 is NOT VERIFIED in culture-agents itself.
+
+## When to use it
+
+An `agent` actor in culture-rules is one of three kinds, chosen by its
+`params`, never guessed:
+
+| Kind | Marked by | What a step does |
+|---|---|---|
+| Bridge actor | `params.bridge_url` | posts to a cultureagent bridge |
+| **Agent run actor (this guide)** | any of `agent_id`, `harness`, `checkouts`, `caller` | submits a run to the culture-agents core |
+| Colleague actor | none of the above | one-shot `colleague work` |
+
+- A workflow **moves to the new actor by naming another actor id** in the
+  step's placement. To go back, name the bridge actor again. Nothing else in
+  the workflow changes.
+- The **bridge actor stays until D6** (planned). Both live side by side.
+- The **Jira conversation with the `operate` role stays on the cultureagent
+  bridge**: the control plane has no unsandboxed role. An answer for it is a
+  follow-up (planned).
+- **A run's question inside a workflow is not supported yet** (planned). Claude
+  Code and OpenCode have no ask path in culture-agents, and a question is not
+  shown as a culture-rules ask. A step has no steer or answer call either.
+- The old mesh actor was removed in 0.48.0 and is not described here.
+
+## Prerequisites on the core's machine
+
+1. **culture-agents' core at control API 4.2**, built and running. A 4.1 core
+   is refused by this actor (`incompatible_version`). culture-agents 0.20.0 is
+   the first release that speaks 4.2; build the core and the `agents` CLI from
+   the same checkout.
+2. The core runs **under the same user as the culture-rules node**. The core's
+   control socket is mode 0600 in a 0700 directory, with no network transport,
+   so only a process of the core's own user can reach it. The node finds the
+   socket from the actor's `socket_path`, else `$CULTURE_AGENTS_SOCKET`, else
+   `$XDG_RUNTIME_DIR/culture-agents/core.sock`, else
+   `${XDG_STATE_HOME:-$HOME/.local/state}/culture-agents/core.sock`.
+3. **An allow-list entry on the core** for exactly the agent, the harness and
+   the checkout. Dispatch is denied by default; no request, task or prompt can
+   add an entry, and only the core's operator edits the file. The file is
+   `${XDG_CONFIG_HOME:-$HOME/.config}/culture-agents/allowlist.json`:
+
+   ```json
+   {
+     "version": 1,
+     "entries": [
+       {
+         "agent_id": "thor-culture-agents",
+         "harness": "claude-code",
+         "repo": "/srv/repos/demo"
+       }
+     ]
+   }
+   ```
+
+   `agent_id`, `harness` and `repo` must match the actor's `agent_id`,
+   `harness` and the **checkout path** the actor maps the clone URL to (the
+   core compares real paths, with no wildcards). One entry per agent,
+   harness and checkout. A step with no matching entry fails `denied`. The core
+   reads the file on each request (`allow-list ok, N entries` is logged at
+   start), so no restart is needed after an edit.
+4. **The checkout exists on that machine and already holds the commit a step
+   names.** Nothing fetches: if the commit is missing the step fails
+   `base_commit_missing` and no run is created. Whoever owns the workflow keeps
+   the checkout current (for example `git -C /srv/repos/demo fetch`).
+
+## The stored actor
+
+Create it as an admin, before any workflow names it. Every parameter:
+
+| Param | Required | Meaning |
+|---|---|---|
+| `agent_id` | yes | the mesh id of the agent the core runs, as the allow-list names it |
+| `harness` | yes | the harness id the core runs (`claude-code`, `opencode`, or `stub` for tests) |
+| `checkouts` | yes | map from **clone URL** to the **checkout path on the core's machine**; the lookup is an exact string match (a trailing slash or `.git` is a different URL) |
+| `caller` | yes | the node's one agent principal: the mesh id the core records as the run's owner. A label, not a proof: the core does not authenticate it, and whoever may edit the actor chooses it |
+| `socket_path` | no | the core's control socket, when it is not at the default places above. A run already submitted keeps the socket its submit went to: an edit here applies to later submits only |
+
+`agent_id` and `caller` must be mesh ids (`<node>-<agent>`, lowercase) and
+`harness` a harness id (lowercase words joined by `-`), as the control API
+defines them; anything else is refused when the actor is saved (code
+`run_agent_format`) and again at dispatch.
+
+And one field of the actor itself:
+
+- **`machine` is mandatory.** Pin the actor to the machine whose node and core
+  serve it (`thor` here). An actor with no machine runs on any node, and a node
+  running code from before this actor would build a *colleague* actor from the
+  same document. Only a pin keeps it on a node that knows the kind. A node on
+  another machine leaves the actor and its runs alone.
+
+All four of `agent_id`, `harness`, `checkouts` and `caller` are required once
+one is present; a document with only some is refused.
+
+### Refusals at save
+
+| Code | Path | Why |
+|---|---|---|
+| `required` | `params.<name>` | one of the four required params is missing or empty (the missing one is named) |
+| `run_agent_and_bridge` | `params.bridge_url` | `bridge_url` beside a run-agent param: an actor is the bridge or the run-agent kind, never both |
+| `run_agent_checkouts` | `params.checkouts` | not a map of non-empty strings, clone URL to checkout path |
+| `run_agent_unpinned` | `machine` | no `machine` set |
+
+An unpinned actor saved before the rule, or written around it, is refused at
+dispatch too: the step fails, not retried, with the same code, and nothing is
+submitted.
+
+### Create it
+
+Save the actor as `actor.json` (the example node is `thor`):
+
+```json
+{
+  "id": "thor-agent-run",
+  "name": "Agent runs on thor",
+  "kind": "agent",
+  "machine": "thor",
+  "params": {
+    "agent_id": "thor-culture-agents",
+    "harness": "claude-code",
+    "checkouts": {
+      "https://github.com/agentculture/demo": "/srv/repos/demo"
+    },
+    "caller": "thor-rules"
+  }
+}
+```
+
+Then, as an admin (writes are dry-run until `--apply`):
+
+```bash
+culture-rules actors create --body @actor.json            # dry run: shows what would be written
+culture-rules actors create --body @actor.json --apply    # write it
+```
+
+The machine `thor` must be enrolled (`culture-rules machines list`), as for any
+pinned actor. The same actor can be created in the editor's **Actors** tab.
+
+## A step
+
+A step is an `actor_task` placed on the actor. Its **inputs**:
+
+| Input | Required | Meaning |
+|---|---|---|
+| `instruction` | yes | the task, in words. The first non-empty of `instruction`, `prompt`, `task`, `text` is used. At most 100000 characters in all, never cut: over it the step is refused |
+| `repo` | yes | the **clone URL** the actor's `checkouts` maps (the input first, then `config.repo`) |
+| `head_sha` | yes | the **full 40-character commit id** the run starts from (the input first, then `config.head_sha`). A branch name or a short id is refused. The run starts from that commit even if a branch moves later |
+| anything else | no | every other input with a value is passed to the agent as **one JSON block** after the instruction, under the heading `## Bound inputs (engine-resolved, verbatim)` |
+
+The inputs `head_branch`, `model`, `async` and `working_path` are not passed in
+that block; `model` and `working_path` are refused (below).
+
+Its **config**:
+
+- `require_commit: true` makes a run that succeeded with **no commit** fail the
+  step (`no_commit`, not retried). It must be true or false.
+- `idempotent: true` is the mark that lets the step's retry policy run again
+  after a run that ended `unknown` (see the table below). Leave it off unless
+  running the task twice is harmless.
+
+Settings the step **refuses**: `model`, `sandbox`, `mode` and `working_path`,
+whether on the input or in the config. They are the core's operator
+configuration, so a step that sets one fails (not ignored), naming the field.
+
+A complete workflow with one such step (`workflow.json`; the placement names the
+actor above):
+
+```json
+{
+  "id": "agent-task-flow",
+  "name": "Run an agent task",
+  "inputs": [
+    {"name": "instruction", "type": "string"},
+    {"name": "repo", "type": "string"},
+    {"name": "head_sha", "type": "string"}
+  ],
+  "steps": [
+    {
+      "id": "work",
+      "kind": "actor_task",
+      "name": "Agent does the task",
+      "inputs": [
+        {"name": "instruction", "type": "string"},
+        {"name": "repo", "type": "string"},
+        {"name": "head_sha", "type": "string"}
+      ],
+      "outputs": [
+        {"name": "run_id", "type": "string", "required": false},
+        {"name": "state", "type": "string", "required": false},
+        {"name": "final_message", "type": "any", "required": false},
+        {"name": "branch", "type": "string", "required": false},
+        {"name": "commits", "type": "any", "required": false}
+      ],
+      "placement": {"actor": "thor-agent-run"},
+      "timeout_s": 1800,
+      "config": {"require_commit": true}
+    }
+  ],
+  "edges": [
+    {"source": "inputs", "source_port": "instruction", "target": "work", "target_port": "instruction"},
+    {"source": "inputs", "source_port": "repo", "target": "work", "target_port": "repo"},
+    {"source": "inputs", "source_port": "head_sha", "target": "work", "target_port": "head_sha"}
+  ],
+  "outputs": [
+    {"name": "final_message", "type": "any", "source": "steps.work.outputs.final_message"},
+    {"name": "branch", "type": "string", "source": "steps.work.outputs.branch"}
+  ]
+}
+```
+
+```bash
+culture-rules workflows create --body @workflow.json --apply
+```
+
+Give the step a `timeout_s` of its own: the run's deadline comes from it (see
+[The deadline](#the-deadline)).
+
+## What a step receives
+
+When the run **succeeds**, the step completes with these outputs:
+
+| Output | Value |
+|---|---|
+| `run_id` | the culture-agents run id |
+| `state` | `succeeded` |
+| `final_message` | the agent's text after its last tool output; `null` when the run has none (never the summary) |
+| `branch` | `runs/<run id>`, the branch in the checkout that holds the run's commits |
+| `commits` | the list of commit ids the run made |
+
+`succeeded` means the agent's turn ended cleanly. It does not mean the task was
+done: read `final_message`, and use `require_commit` when the task must leave a
+commit.
+
+Every other end **fails the step**:
+
+| Run state | Step | Retried by the step's retry policy |
+|---|---|---|
+| `failed` | fails | yes |
+| `timed_out` | fails | yes |
+| `cancelled` | fails | no (stopped on purpose). The node's own cancel of a run whose step attempt is already over is not delivered at all: it never uses up a retry |
+| `unanswered` | fails | no (the operator's time to answer passed) |
+| `unknown` | fails, "its outcome is not assumed" | only with `config.idempotent: true` |
+| `succeeded` with no commit and `require_commit` | fails `no_commit` | no |
+
+A failed step keeps no outputs, so **for a failed run the branch and commit ids
+are in the error message** (`...; branch runs/<id>, commits <ids>`), not in the
+outputs.
+
+## The deadline
+
+The run's deadline is **the step's deadline less 60 seconds**
+(`DEADLINE_MARGIN_S` in `culture_rules/actors/run_mapping.py`). The step's
+deadline is its start plus `timeout_s`. The margin lets the run end
+`timed_out` at the core, and that state reach the step, before the step times
+out itself. A step with **less than 60 seconds left is refused before any
+submit** (not retried, nothing created at the core): a run needs that margin to
+reach its end in time. The deadline is sent once per attempt; a repeat of the
+same attempt sends the identical request, so the core replays the first run.
+
+## Refusals and outages
+
+At submit time (the step has just asked the core to run):
+
+| What happened | The step |
+|---|---|
+| `limit_reached`, `admission_held`, `unavailable` | **blocked**: no attempt is used, asked again later |
+| the core does not answer | **blocked**, asked again with the same idempotency key |
+| `denied` (no allow-list entry) | fails, not retried |
+| `invalid` (for example a bad field) | fails, not retried |
+| `invalid` on `/base_commit` | fails `base_commit_missing`, not retried; the commit is not in the checkout |
+| `unsupported`, `not_found`, `conflict`, `internal` | fails, not retried |
+| `incompatible_version` (a 4.1 core) | fails, not retried |
+| an answer that is not the contract's | fails, not retried |
+| before any submit: a setting the step may not set, a URL with no checkout, a `head_sha` that is not a full commit id, no instruction, a task over the limit, less than 60 seconds left | fails, not retried; nothing is submitted |
+
+While the step waits (the node reads the run each cycle):
+
+| What happened | The step |
+|---|---|
+| the core does not answer, or its answer cannot be read at all | **nothing changes**; no state is invented; it asks again next cycle |
+| a result that can be read but has a state or `commits` outside the contract | fails as `unrecognised`, not retried |
+| `limit_reached`, `admission_held`, `unavailable` | nothing changes |
+| `not_found` (the run's directory was removed) and any other refusal | fails, not retried. After another refusal the node still asks the core to cancel the run, which may be active |
+| the step's attempt ended some other way (it timed out, a newer attempt runs) | the run's late result is not delivered; the node cancels the run and closes its record |
+
+A step that waits past its own deadline times out by the engine's rules, as any
+step does.
+
+## Watching and cancelling
+
+While a step waits, a read of the workflow run through the API
+(`culture-rules runs show <workflow run id>`, or `GET /runs/{id}`) carries
+`agent_run` on that step: the run id, its `status` (`submitting`, `submitted` or
+`terminal`), `terminal_state`, the `machine`, the `actor` and the `attempt`. A
+loop step shows the latest attempt's record. The run token is never in it.
+
+With the run id, the operator uses the `agents` CLI on the core's machine:
+
+```bash
+agents runs show <run id>      # state
+agents runs attach <run id>    # follow its events until it ends
+agents runs cancel <run id> --without-token --reason "operator stop"
+```
+
+The CLI keeps its own tokens for runs it submitted. A run this node submitted
+has its token in the node's token file, not the CLI's, so the operator cancels
+it **as the socket's owner** with `--without-token`; the core accepts that only
+on its own control socket and records it as made without the token. Steering
+and answering need the token and are not offered to a step.
+
+**The node cancels too.** Each cycle, for each of its own records whose step
+attempt is over (the step was cancelled, timed out or failed, the workflow run
+ended, or a newer attempt of the step runs), the node cancels the run. It uses
+the kept token, or, when none is usable, cancels as the socket's owner. It
+takes run ids **only from its own records**, never from the core's list, so it
+never cancels a run another caller started beside it. It asks the core up to
+5 times for one run; after that, a core that stays down leaves the run to end
+by its own deadline.
+
+## The token
+
+The core returns a run's `run_token` **once**, in the answer to the submit, and
+never on a replay. The node keeps it in a file:
+
+- the directory is `<state dir>/run-tokens/`, where the state directory is
+  `${XDG_STATE_HOME:-$HOME/.local/state}/culture-rules` (the node has no setting
+  for another). The directory is mode 0700, each file mode 0600 and named by the
+  run id. A state directory under `/tmp` is refused.
+- it is **never** in the store (which every replica member reads), a log line,
+  an error message, the audit log, an API answer or a step's output.
+- it is removed when the run is terminal. A **sweep** each cycle also removes a
+  token file older than one hour that no open record names. Nothing is swept
+  while any open record has no run id yet.
+- a lost token is lost: the run is still found by its key, and the node cancels
+  it as the socket's owner. The token file is the one place to protect. It lives
+  on the pinned machine, which is the same machine as the core.
+
+## Restarts and outages
+
+The node keeps one record per submitted run in the store (collection
+`agent_run_records`), written **before** the submit, and reads every open record
+of its machine each cycle. Nothing is held only in memory.
+
+- **A restart of the node** loses no step: it reads its records and resumes. A
+  node that dies between the submit and the write of the run id repeats the
+  attempt with the same key and the core replays the first run, so there is one
+  run. Stopping the node leaves a running run running.
+- **A restart of the core** (the unit's workers survive, culture-agents'
+  `docs/core-service.md`): while the core does not answer, a waiting step
+  changes nothing and a submit is blocked. When it is back, the next cycle reads
+  the run. A run's worker across a restart of the unit is NOT VERIFIED in
+  culture-agents.
+- **A store outage** fails the stage for the cycle; the node records it and the
+  next cycle retries.
+
+Limits an operator must know:
+
+- A store write that **fails right after the core created a run** leaves the
+  step blocked: it asks again as the same attempt with the same key, the core
+  answers with the same run, and its id is recorded then. No second run.
+- A submit answered with something that is **not the contract's** fails the
+  step, not retried. If the core did create a run, it is not tracked and ends
+  by its own deadline.
+- With a core that is **slow to answer**, each of the two stages (read and
+  deliver; cancel) starts no further record after 20 seconds in a cycle and
+  goes on from there in the next. The record in hand is finished first, so a
+  stage can run longer by one record's requests (up to about 45 seconds).
+- A repeated submit the core answers with **`conflict`** (its answer was lost
+  and the actor or the inputs changed since) fails the step, not retried; the
+  node then cancels the run the core holds under the key.
+- A step that stays **blocked until the run deadline it first sent has passed**
+  (the core down for about the step's timeout less a minute) fails, not
+  retried: the repeat must send the identical request and that deadline is over.
+- A record whose **actor was deleted, disabled or pinned elsewhere** is left
+  alone: its step ends by its own deadline and its run by the run's.
+- A record with **no run id** whose attempt is over (the submit never answered)
+  is closed as `abandoned`; a run the core may hold for it ends by its deadline.
+  A step that is blocked (the core did not answer, or said wait) is not over:
+  its record stays open and the step asks again with the same key.
+- Loop steps show the **latest attempt's** record in `agent_run`.
+- Neither the node nor a step steers, answers or supervises a run.
+
+## Run branches stay until you remove them
+
+culture-rules removes **no** run branch. The `runs/<run id>` branches of
+finished steps, including a run that ended after its step was over, **stay in
+the checkout** until the operator removes them on the core's machine:
+
+```bash
+agents branches list --repo /srv/repos/demo            # each runs branch, its run's state, the git evidence
+agents branches remove --repo /srv/repos/demo --dry-run   # what would be deleted
+agents branches remove --repo /srv/repos/demo             # delete what is safe
+```
+
+The repository must be one the allow-list names. `remove` deletes a branch only
+when its run is finished and readable, and git shows its commits reachable from
+**another ref**: merge or push the work first, or the branch is skipped with the
+reason (its commits would be lost). Every skipped branch is listed.
+
+## Try it against a stub core
+
+There are two honest ways, and one more that needs a database.
+
+### 1. Start a core with the stub harness (checked)
+
+The stub harness needs no sandbox and no model. It writes the files its task
+names (`files: a.txt, b.txt`) and commits them. This needs a **built**
+culture-agents core (`npm ci && npm run build` in its `core/`; skip this when `core/dist/` is already built); set `CORE` to
+its checkout. The socket directory must be mode 0700 and the socket path short
+(under about 100 characters), so it is made under your cache directory, not
+`/tmp`.
+
+```bash
+CORE=/path/to/culture-agents            # a built checkout of culture-agents
+mkdir -p "$HOME/.cache"
+STUB=$(mktemp -d "$HOME/.cache/ca-stub.XXXXXX")       # mode 0700, short path
+: "${STUB:?no temporary directory was made: stop here}"
+mkdir -p "$STUB/config/culture-agents" "$STUB/state" "$STUB/demo-repo"
+
+# a checkout with one commit
+git -C "$STUB/demo-repo" init -q -b main
+echo hi > "$STUB/demo-repo/README"
+git -C "$STUB/demo-repo" add README
+git -C "$STUB/demo-repo" -c user.name=t -c user.email=t@t.invalid commit -qm one
+SHA=$(git -C "$STUB/demo-repo" rev-parse HEAD); echo "$SHA"
+
+# the core's own configuration: the server name, the allow-list entry, the stub harness
+printf 'server:\n  name: thor\n' > "$STUB/server.yaml"
+cat > "$STUB/config/culture-agents/allowlist.json" <<EOF
+{"version":1,"entries":[{"agent_id":"thor-culture-agents","harness":"stub","repo":"$STUB/demo-repo"}]}
+EOF
+echo '{"stub":true,"dockerBin":"/nonexistent/docker","openshellBin":"/nonexistent/openshell"}' \
+  > "$STUB/config/culture-agents/harness.json"
+
+# start the core (these variables apply to this one process only)
+env CULTURE_AGENTS_SOCKET="$STUB/core.sock" CULTURE_AGENTS_STATE_DIR="$STUB/state" \
+    CULTURE_SERVER_YAML="$STUB/server.yaml" XDG_CONFIG_HOME="$STUB/config" \
+    XDG_STATE_HOME="$STUB/state" \
+    node "$CORE/core/dist/src/daemon/main.js" > "$STUB/core.out" 2> "$STUB/core.err" &
+echo $! > "$STUB/core.pid"; sleep 3; cat "$STUB/core.err"
+```
+
+`core.err` should say `listening on .../core.sock ... allow-list ok, 1 entries`.
+Check the core and send it one run by hand, with the culture-agents CLI (run
+from the culture-agents checkout, `uv run agents ...`):
+
+```bash
+export CULTURE_AGENTS_SOCKET="$STUB/core.sock"
+cd "$CORE"
+uv run agents agents list
+uv run agents runs submit --agent thor-culture-agents --harness stub \
+  --repo "$STUB/demo-repo" --task "files: hello.txt" --base-commit "$SHA"
+sleep 2
+uv run agents runs list
+uv run agents branches list --repo "$STUB/demo-repo"
+uv run agents branches remove --repo "$STUB/demo-repo" --dry-run   # skipped: not reachable from another ref
+```
+
+To stop the core: `kill "$(cat "$STUB/core.pid")"`. Remove `$STUB` when you are
+done. Change back to the culture-rules checkout before part 3 (the `cd "$CORE"`
+above moved you).
+
+### 2. The actor against a fake core (checked)
+
+The repository's own tests run the node, the actor and a fake core on a Unix
+socket, including a step that resumes when its run ends, a cancel, a restart of
+the node and an outage. No database and no running core is needed:
+
+```bash
+uv sync
+uv run pytest tests/actors/test_run_agent.py tests/actors/test_run_agent_hooks.py \
+  tests/actors/test_run_agent_hooks_outages.py tests/node/test_run_agent_kind.py \
+  tests/server/test_run_agent_run_id.py -q
+```
+
+`tests/actors/test_run_agent_hooks.py` has the step-resumes cases
+(`test_a_terminal_state_is_delivered_to_the_step_once` and the others).
+
+### 3. A real node against the stub core
+
+The full path is the real API, a real node and a MongoDB replica set. The
+repository's CLI cannot use the in-memory store, so it needs MongoDB and
+Docker. This part was run end to end on 2026-12-09 by a reader with only this
+guide (one machine, the stub harness): the step waited, then resumed with its
+five outputs.
+
+Run the commands from this checkout. Where `culture-rules` is not on your PATH,
+write `uv run culture-rules` in its place. Keep `actor.json` and `workflow.json`
+outside the checkout, for example in `$STUB`.
+
+First the store and the API, as steps 1 and 2 of [`docs/demo.md`](../demo.md)
+give them. The dev identity below is unauthenticated and makes everyone an
+admin, so it is for a laptop only:
+
+```bash
+# a disposable single-node replica set on 127.0.0.1:27118; it writes an env.sh
+# that sets only CULTURE_RULES_MONGO_URI, CULTURE_RULES_MONGO_TLS_CA_FILE and
+# CULTURE_RULES_API_URL
+bash docs/demo/mongo.sh up /tmp/culture-rules-demo
+source /tmp/culture-rules-demo/env.sh
+
+# the API on port 8791 (pick another free port if it is taken, and set
+# CULTURE_RULES_API_URL to match)
+export CULTURE_RULES_INSECURE_DEV_IDENTITY=1 CULTURE_RULES_IDENTITY=ori
+culture-rules serve --port 8791 --admin ori &
+export CULTURE_RULES_API_URL=http://127.0.0.1:8791
+curl -s "$CULTURE_RULES_API_URL/health"   # "degraded" is right: no node has beaten yet
+```
+
+Then, with the stub core from part 1 still running (`$STUB` and `$SHA` as set
+there):
+
+```bash
+# the machine the actor is pinned to, and the node's name for it
+culture-rules machines create --apply \
+  --body '{"name":"thor","platform":"linux-x86_64","roles":["engine_node","runner"]}'
+
+# the actor, pointing at the stub core's socket; the clone URL maps to the stub checkout
+cat > actor.json <<EOF
+{"id":"thor-agent-run","name":"Agent runs on thor","kind":"agent","machine":"thor",
+ "params":{"agent_id":"thor-culture-agents","harness":"stub",
+  "checkouts":{"https://github.com/agentculture/demo":"$STUB/demo-repo"},
+  "caller":"thor-rules","socket_path":"$STUB/core.sock"}}
+EOF
+culture-rules actors create --body @actor.json --apply
+
+# the workflow from "A step" above, saved as workflow.json, then a direct run
+culture-rules workflows create --body @workflow.json --apply
+culture-rules workflows run agent-task-flow --apply \
+  --input instruction="files: from-rules.txt" \
+  --input repo=https://github.com/agentculture/demo \
+  --input head_sha="$SHA"
+
+# drive the node a few cycles, then read the run
+for i in 1 2 3 4 5; do culture-rules node run --once --host thor; sleep 1; done
+culture-rules runs list
+culture-rules runs show <the workflow run id>
+```
+
+`node run` may warn that the optional events extra is not installed; that is
+expected here. The stub ends a run within a few seconds, so by the time you
+read the run the step's `agent_run` usually says `terminal` already; with a
+real harness it says `submitted` while the step waits. After the step resumes
+its outputs are: `state` `succeeded`, a `final_message`, the branch
+`runs/<id>` and one commit id. In the stub checkout,
+`agents branches list --repo "$STUB/demo-repo"` then shows that branch, which is
+still there until you remove it.
+
+When you are done: stop the API and the stub core (the processes you started),
+run `bash docs/demo/mongo.sh down /tmp/culture-rules-demo`, and remove `$STUB`.
+
+## What is not built, and what is not verified
+
+- A run's **question inside a workflow**, and steer from a step: not built
+  (planned); Claude Code and OpenCode have no ask path in culture-agents.
+- A **person** owning a run through chat: not built (planned).
+- The Jira conversation's `operate` role on the control plane: not built
+  (planned); it stays on the cultureagent bridge.
+- **Automatic placement** across hosts and a core on each node machine: not
+  built (planned). The actor, the core and the checkout are on one machine.
+- The **acceptance on a real machine** is NOT VERIFIED, as is a **real harness**
+  through this actor.
+- Part 3 above was run with the stub harness on one machine and a disposable
+  MongoDB; a waiting step's `submitting` and `submitted` states were not seen
+  there, because the stub ends too quickly.
