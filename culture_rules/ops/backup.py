@@ -108,10 +108,13 @@ RUN_COLLECTIONS = (
     "runs",
     "audit",
     "run_completions",
+    "agent_run_records",
     "github_comment_once",
     "fixer_status_comments",
 )
-"""Run history, in scan order (module doc, "Run events and decision state"); last, the
+"""Run history, in scan order (module doc, "Run events and decision state"); the run-agent
+actor's records (one per dispatched step, never a token: the token files are not in the store
+and are not backed up), so a restored waiting step still finds its culture-agents run; last, the
 ``github.comment`` once-key claims (d25), so a restore never posts a once comment again,
 and the status comments per chain (d26, written by no code since R1; kept so an older
 backup still restores)."""

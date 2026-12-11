@@ -1,0 +1,14 @@
+{
+  "run_id": "thor-culture-agents.run.01JDQ5V7M2K8X9Y0Z1A2B3C4D5",
+  "state": "failed",
+  "summary": "I could not finish: the harness stopped.",
+  "branch": null,
+  "commits": [],
+  "ended_at": "2026-11-25T10:00:40Z",
+  "error": {
+    "code": "internal",
+    "message": "harness exited with status 1",
+    "retryable": false
+  },
+  "final_message": "I could not finish: the harness stopped."
+}

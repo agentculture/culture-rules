@@ -8194,6 +8194,7 @@
     },
     "/runs/{run_id}": {
       "get": {
+        "description": "A run. A step that waits on a culture-agents run carries `agent_run` (its run id,\nmachine and record status), joined from the actor's record; read only, no token.",
         "operationId": "get_run",
         "parameters": [
           {

@@ -1,0 +1,35 @@
+{
+  "run": {
+    "id": "thor-culture-agents.run.01JDQ5V7M2K8X9Y0Z1A2B3C4D5",
+    "agent_id": "thor-culture-agents",
+    "session_id": "thor-culture-agents.ses.01JDQ5V7M2K8X9Y0Z1A2B3C4D5",
+    "harness": "claude-code",
+    "repo": "/srv/repos/demo",
+    "task": "Add a unit test for the parser's empty-input case.",
+    "owner": {
+      "kind": "operator",
+      "id": "thor-operator"
+    },
+    "idempotency_key": null,
+    "deadline": null,
+    "state": "queued",
+    "state_reason": null,
+    "terminal": false,
+    "created_at": "2026-11-25T10:00:00Z",
+    "updated_at": "2026-11-25T10:00:00Z",
+    "started_at": null,
+    "ended_at": null,
+    "cursor": 1,
+    "live_control": true,
+    "worker_pid": 41231,
+    "branch": null
+  },
+  "run_token": "example-run-token-for-fixtures-only-0000000",
+  "warnings": [
+    {
+      "code": "signal_unknown",
+      "signal": "heat",
+      "message": "the heat signal is missing; this local submit was admitted without it"
+    }
+  ]
+}

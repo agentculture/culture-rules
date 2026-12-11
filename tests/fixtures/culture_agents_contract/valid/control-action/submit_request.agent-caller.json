@@ -1,0 +1,10 @@
+{
+  "agent_id": "thor-culture-agents",
+  "harness": "claude-code",
+  "repo": "/srv/repos/demo",
+  "task": "Add a unit test for the parser's empty-input case.",
+  "caller": {
+    "kind": "agent",
+    "id": "thor-planner"
+  }
+}

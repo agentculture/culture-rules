@@ -53,6 +53,7 @@ from culture_rules.model.refs import (
     var_name,
 )
 from culture_rules.model.rule import TRIGGER_KINDS, Rule, Trigger, WorkflowRef
+from culture_rules.model.run_agent_actor import run_agent_errors
 from culture_rules.model.variable import VALID_VARIABLE_NAME_RE
 from culture_rules.model.variable_refs import condition_variable_refs, rule_field
 from culture_rules.model.workflow import LOOP_KINDS, Edge, Output, Port, Step, Variable, Workflow
@@ -929,6 +930,9 @@ def _check_actor(obj: Actor, path: str, errors: Errors) -> None:
     if obj.kind == "app":
         for sub, code, message in app_param_errors(obj.params):
             _err(errors, _join(_join(path, "params"), sub), code, message)
+    if obj.kind == "agent":
+        for sub, code, message in run_agent_errors(obj.params, obj.machine):
+            _err(errors, _join(path, sub), code, message)
 
 
 def _check_machine(obj: Machine, path: str, errors: Errors) -> None:

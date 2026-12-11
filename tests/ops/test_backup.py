@@ -462,6 +462,7 @@ def test_the_backup_carries_the_decision_state_in_a_consistent_order():
         "runs",
         "audit",
         "run_completions",
+        "agent_run_records",  # after the runs whose steps they belong to
         "github_comment_once",
         "fixer_status_comments",
     )
@@ -481,3 +482,25 @@ def test_a_restore_keeps_the_comment_once_claims(s3, clock):
     target = MemoryStore()
     make_backup(s3, store, clock).restore(target)
     assert target.get(ONCE_COLLECTION, "c" * 64)["state"] == "posted"
+
+
+def test_the_run_agent_records_are_backed_up_and_restored(s3, clock):
+    from culture_rules.actors import run_records as rr
+
+    store = MemoryStore()
+    seed(store)
+    rr.write_record(
+        store, run_id="run0", step_id="work", attempt=1, actor="builder", machine="thor"
+    )
+    b = make_backup(s3, store, clock)
+    b.snapshot()
+    clock.advance(hours=1)
+    rr.write_record(
+        store, run_id="run1", step_id="work", attempt=1, actor="builder", machine="thor"
+    )
+    assert b.increment().counts[rr.AGENT_RUN_RECORDS] == 1
+    target = MemoryStore()
+    b.restore(target)
+    restored = sorted(r["run_id"] for r in target.find(rr.AGENT_RUN_RECORDS, {}))
+    assert restored == ["run0", "run1"]
+    assert all("token" not in key for r in target.find(rr.AGENT_RUN_RECORDS, {}) for key in r)

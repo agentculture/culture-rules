@@ -45,14 +45,19 @@ A :class:`Node` on host ``H`` does, every cycle (:meth:`Node.run_once`):
    delivery was lost (a crash between recording the answer and delivering it;
    :func:`~culture_rules.actors.human.redeliver`), and delivers bridge agent results the
    API recorded from a bridge's callback (:func:`~culture_rules.actors.agent.redeliver_bridge`;
-   a result for an attempt the step has moved past is discarded). The run's
+   a result for an attempt the step has moved past is discarded), and reads each open
+   culture-agents run record of this machine once, delivering the runs that are over
+   (:func:`~culture_rules.actors.run_agent_hooks.deliver_open_runs`). The run's
    compare-and-set keeps it exactly once when several nodes redeliver the same answer,
    and the actor's limit slot is freed (:mod:`culture_rules.node.completions`);
 6. **drive** - ticks the :class:`~culture_rules.engine.runs.Executor` until idle; actors
    are reached through :class:`~culture_rules.node.actors.ActorRouter`; then **cancel** -
    asks each bridge this node can reach (an actor on this machine, or on none) to cancel
    the jobs whose step attempt is over (:func:`~culture_rules.actors.agent.cancel_orphans`,
-   d21 phase 2), so an orphaned agent session never holds a bridge's seat;
+   d21 phase 2), so an orphaned agent session never holds a bridge's seat, and cancels the
+   culture-agents run of each of this machine's records whose step attempt is over, for an
+   actor pinned to this machine (:func:`~culture_rules.actors.run_agent_hooks.cancel_ended_runs`;
+   run ids from those records only), then sweeps token files nothing else removes;
 7. **report** - optional: posts finished runs this node started through
    :meth:`~culture_rules.engine.reports.RunReporter.observe`.
 
@@ -75,7 +80,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from culture_rules.actors import agent, human
+from culture_rules.actors import agent, human, run_agent_hooks
+from culture_rules.actors import run_records as agent_runs
 from culture_rules.engine.claims import DEFAULT_LEASE, RULE_ATTEMPT_BUDGETS
 from culture_rules.engine.decisions import RULE_DECISIONS
 from culture_rules.engine.named_lease import LEASES_COLLECTION
@@ -121,6 +127,8 @@ __all__ = [
 
 log = logging.getLogger("culture_rules.node")
 
+_MACHINE = "machine"
+
 _CORE_COLLECTIONS = (
     "rules",
     "workflows",
@@ -134,6 +142,7 @@ _CORE_COLLECTIONS = (
     "actor_usage",
     human.ASKS_COLLECTION,
     agent.BRIDGE_INVOCATIONS,
+    agent_runs.AGENT_RUN_RECORDS,
     PROBE_STATE,
     LEASES_COLLECTION,
     HOOK_STATS_COLLECTION,
@@ -438,8 +447,10 @@ class Node:
                 self._stage(report, self._poll, consumer, report)
             self._stage(report, self._start_fired, report)
             self._stage(report, self._redeliver, report)
+            self._stage(report, self._deliver_agent_runs, report)
             self._stage(report, self._drive, report)
             self._stage(report, self._cancel_orphans, report)
+            self._stage(report, self._cancel_agent_runs, report)
             if self._reporter is not None and self._report_token is not None:
                 self._stage(report, self._report, report)
         return report
@@ -503,6 +514,13 @@ class Node:
         report.redelivered += human.redeliver(self._store, self.executor)
         report.redelivered += agent.redeliver_bridge(self._store, self.executor)
 
+    def _deliver_agent_runs(self, report: CycleReport) -> None:
+        """Read each open culture-agents run record of this machine and deliver the runs
+        that are over (:func:`~culture_rules.actors.run_agent_hooks.deliver_open_runs`)."""
+        report.redelivered += run_agent_hooks.deliver_open_runs(
+            self._store, self.executor, self._run_agent_adapter, self.host
+        )
+
     def _drive(self, report: CycleReport) -> None:
         report.transitions += self.executor.run_until_idle(self._max_ticks)
 
@@ -511,6 +529,30 @@ class Node:
         this node can reach (:func:`~culture_rules.actors.agent.cancel_orphans`)."""
         del report
         agent.cancel_orphans(self._store, self._bridge_adapter, clock=self._clock)
+
+    def _cancel_agent_runs(self, report: CycleReport) -> None:
+        """Cancel the culture-agents runs of this machine's records whose step attempt is
+        over, then sweep token files nothing else removes
+        (:func:`~culture_rules.actors.run_agent_hooks.cancel_ended_runs`)."""
+        del report
+        run_agent_hooks.cancel_ended_runs(
+            self._store, self._run_agent_adapter, self.host, clock=self._clock
+        )
+        actors = self._store.find(ACTORS_COLLECTION, {_MACHINE: self.host})
+        run_agent_hooks.sweep_token_files(
+            self._store,
+            run_agent_hooks.token_stores(self._run_agent_adapter, (a.get("id") for a in actors)),
+        )
+
+    def _run_agent_adapter(self, actor_id: Any) -> Any:
+        """The culture-agents run actor of ``actor_id`` when this node may act for it: a
+        stored actor pinned to this very machine (its run tokens are on this machine; an
+        unpinned one is never served), else ``None``."""
+        doc = self._store.get(ACTORS_COLLECTION, actor_id) if isinstance(actor_id, str) else None
+        if not doc or doc.get("deleted_at") or doc.get(_MACHINE) != self.host:
+            return None
+        limited = self.router.limited(actor_id)
+        return run_agent_hooks.run_agent_port(getattr(limited, "inner", None))
 
     def _bridge_adapter(self, actor_id: Any) -> Any:
         """The adapter of ``actor_id`` when this node may call its bridge: the actor lives

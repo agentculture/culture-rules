@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/). This project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.49.0] - 2026-12-10
+
+### Added
+
+- A third `agent` actor kind, the run-agent actor (`culture_rules/actors/run_agent.py`): a workflow step runs as a culture-agents run through that product's control API (4.2 or later) on the node's own machine. The step waits; the node reads the run's state each cycle and, at a terminal state, resumes the workflow with five outputs (`state`, `message`, `branch`, `commits`, `run_id`) or fails the step with the run's reason. culture-rules owns no session: the run is listed, attached to and cancelled with the `agents` CLI as any other run (culture-agents issue 2, gate D4; guide `docs/actors/agents.md`, operations `docs/operations/agent-runs.md`)
+- The stored actor's `params` choose the kind: any of `agent_id`, `harness`, `checkouts`, `caller` marks the run-agent actor, all four are required once one is present, `bridge_url` beside them is refused, and the actor must be pinned to a machine. The rules are checked at save and again at dispatch; a document that breaks one fails the step with the rule's code and submits nothing
+- Run records in the store (collection `agent_run_records`), one per dispatched step, so a restarted node finds its runs again and never submits a step twice (the submit carries an idempotency key). The run's token is kept in a 0600 file in a 0700 directory under the node's state directory, never in the store, a log or `/tmp`
+- A step's deadline becomes the run's deadline less a 60 second margin; a step with less than the margin left is refused before any submit. Cancelling a workflow run cancels its agent runs, with the token, or as the socket's owner when the token file is lost
+- `GET /runs/{id}` carries `agent_run` (the agent run id, the record status, the terminal state, the machine, the actor and the attempt) on a step that waits for an agent run (`api/openapi.json`)
+- `culture_rules/actors/agents_client.py`: the control API client, cited (copied) from culture-agents' reference client; a test fails when the copy's digest drifts from the recorded one (`tests/fixtures/culture_agents_contract/`)
+- The store backup includes the run records (`agent_run_records`), so a restored waiting step still finds its culture-agents run; the token files are not in the store and are not backed up
+
 ## [0.48.0] - 2026-12-09
 
 ### Removed

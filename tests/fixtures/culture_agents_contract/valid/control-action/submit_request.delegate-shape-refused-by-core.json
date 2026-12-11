@@ -1,0 +1,11 @@
+{
+  "agent_id": "thor-culture-agents",
+  "harness": "claude-code",
+  "repo": "/srv/repos/demo",
+  "task": "Add a unit test for the parser's empty-input case.",
+  "caller": {
+    "kind": "operator",
+    "id": "thor-operator"
+  },
+  "parent_run_id": "thor-reviewer.run.01JDQ5V7M2K8X9Y0Z1A2B3C4D6"
+}
