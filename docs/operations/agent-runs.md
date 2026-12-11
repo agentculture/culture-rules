@@ -62,7 +62,8 @@ files nothing names after an hour; the run is then cancelled without a token).
   a real run is NOT VERIFIED.
 - **The socket**: the node and the core run under the same user and the socket
   path matches the actor's `socket_path` or the default. A refused or missing
-  socket makes steps wait (blocked), not fail.
+  socket makes steps wait (blocked), not fail, until the run deadline the step
+  first sent has passed (about its timeout less a minute); then the step fails.
 - **Open records**: any record whose actor was deleted or pinned elsewhere is
   left alone; its step ends by its own deadline.
 - **Branches**: `agents branches list --repo <checkout>` on a schedule you
@@ -85,9 +86,9 @@ not something this feature changes.
 - A submit whose answer is not the contract's (after the core may have created
   the run) fails the step, not retried; such a run is not tracked and ends by
   its own deadline.
-- Each of the node's two stages for agent runs (read and deliver; cancel) spends
-  at most 20 seconds in one cycle. With a core that is slow to answer, the
-  records it did not reach come first in the next cycle.
+- Each of the node's two stages for agent runs (read and deliver; cancel) starts
+  no further record after 20 seconds in one cycle and goes on from there in the
+  next; the record in hand is finished first (up to about 45 seconds more).
 - A run's reads and its cancel go to the control socket its submit went to,
   also after the actor's `socket_path` was edited.
 - A step needs at least 60 seconds left to submit; the run's deadline is the

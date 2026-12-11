@@ -80,8 +80,8 @@ TOKEN_SWEEP_GRACE_S = 3600.0
 directory may have saved it a moment before writing its run id on the record."""
 
 STAGE_BUDGET_S = 20.0
-"""How long one of the two hooks may spend on its records in one node cycle."""
-_stopped_at: dict[tuple[str, str], str] = {}
+"""After this long in one node cycle, a hook starts no further record."""
+_stopped_at: dict[tuple[str, str], tuple[str, str]] = {}
 """Per stage and machine, the last record handled by a cycle that ran out of budget."""
 
 Adapters = Callable[[Any], "RunAgentActor | None"]
@@ -134,28 +134,36 @@ def _log_failure(what: str, record: Mapping[str, Any], exc: BaseException) -> No
 def _in_turn(
     stage: str, machine: str, records: list[dict[str, Any]], budget_s: float
 ) -> Iterable[dict[str, Any]]:
-    """``records`` one by one for at most ``budget_s`` seconds, starting after the record
-    the stage stopped at last cycle.
+    """``records`` one by one, starting after the record the stage stopped at last cycle;
+    no new record is started once ``budget_s`` seconds have passed.
 
-    A core that is slow to answer costs up to one request timeout for each record. The
+    A core that is slow to answer costs up to a few request timeouts for each record. The
     budget keeps one stage from holding the node's cycle (and every other workflow) for the
     whole backlog; the turn order makes the records it did not reach come first next cycle.
+    The record in hand is finished, so a stage may run past the budget by one record's
+    requests. The place is kept per stage and machine in this process.
     """
     cursor = _stopped_at.pop((stage, machine), None)
-    start = next((i for i, r in enumerate(records) if r["id"] == cursor), -1) + 1
+    # ``records`` are in (created_at, id) order, so the place after the last handled record
+    # is found by that order even when the record itself is closed and gone from the list
+    start = 0 if cursor is None else sum(1 for r in records if _order(r) <= cursor)
     began = time.monotonic()
     for record in records[start:] + records[:start]:
         if time.monotonic() - began > budget_s:
             log.warning(
-                "the %s stage stopped after %.0f s with records left; they come first next "
+                "the %s stage started no new record after %.0f s; the rest come first next "
                 "cycle",
                 stage,
                 budget_s,
             )
             return
         yield record
-        _stopped_at[(stage, machine)] = record["id"]
+        _stopped_at[(stage, machine)] = _order(record)
     _stopped_at.pop((stage, machine), None)
+
+
+def _order(record: Mapping[str, Any]) -> tuple[str, str]:
+    return (str(record.get("created_at")), str(record["id"]))
 
 
 def deliver_open_runs(
@@ -173,7 +181,11 @@ def deliver_open_runs(
     for record in _in_turn("deliver", machine, rr.list_open(store, machine), budget_s):
         try:
             adapter = adapters(record.get("actor"))
-            if adapter is not None and adapter.deliver(record, executor):
+            if adapter is None:
+                continue
+            if record.get(_AGENT_RUN_ID) and attempt_over(store, record) is not None:
+                adapter.close_over(record)  # a late result is not this attempt's any more
+            elif adapter.deliver(record, executor):
                 changed += 1
         except _HOOK_ERRORS as exc:
             _log_failure("delivery", record, exc)
@@ -248,7 +260,7 @@ def _cancel_one(store: Any, adapters: Adapters, record: Mapping[str, Any], now: 
     if adapter is None:
         return False
     if not record.get(_AGENT_RUN_ID):
-        rr.mark_terminal(store, record["id"], ABANDONED)
+        rr.mark_terminal(store, record["id"], ABANDONED, only_without_run=True)
         log.warning(
             "run record %s has no run id and its step attempt is over (%s): closed; a run the "
             "core may hold for it ends by its own deadline",

@@ -164,16 +164,27 @@ def set_agent_run_id(store: StoragePort, rec_id: str, agent_run_id: str) -> dict
     return set_agent_run_id(store, rec_id, agent_run_id)  # lost a race: re-read, re-check
 
 
-def mark_terminal(store: StoragePort, rec_id: str, state: str) -> dict[str, Any] | None:
-    """Mark the record terminal with the run's terminal state; the first state wins."""
+def mark_terminal(
+    store: StoragePort, rec_id: str, state: str, *, only_without_run: bool = False
+) -> dict[str, Any] | None:
+    """Mark the record terminal with the run's terminal state; the first state wins.
+
+    With ``only_without_run`` the record is closed only while it names no run: a run id set
+    meanwhile (by another process) keeps it open.
+    """
     _require_text("state", state)
     current = store.get(AGENT_RUN_RECORDS, rec_id)
     if current is None or current["status"] == TERMINAL:
         return current
+    expected: dict[str, Any] = {"status": current["status"]}
+    if only_without_run:
+        if current.get("agent_run_id") is not None:
+            return current
+        expected["agent_run_id"] = None
     res = store.update_if(
         AGENT_RUN_RECORDS,
         rec_id,
-        {"status": current["status"]},
+        expected,
         {"status": TERMINAL, "terminal_state": state, "terminal_at": _now()},
     )
     return res.document if res.won else store.get(AGENT_RUN_RECORDS, rec_id)

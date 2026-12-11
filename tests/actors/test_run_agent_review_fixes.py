@@ -239,3 +239,106 @@ def test_open_records_are_read_by_status_with_one_index() -> None:
     rr.list_open(store, HOST)
     assert all("status" in where for where in store.wheres)
     assert store.indexes == [(rr.AGENT_RUN_RECORDS, (("status", 1), ("machine", 1)), rr.OPEN_INDEX)]
+
+
+# -- a late result is not delivered to an attempt that is over ----------------------------
+
+
+def test_the_nodes_own_cancel_does_not_use_up_the_steps_retries(rig) -> None:
+    node = rig.node()
+    run_id = rig.start(node, timeout_s=600, retry=RetryPolicy(max_attempts=3, backoff_s=300))
+    first = rig.agent_run()
+    rig.book.runs[first]["deadline"] = None  # a core that is slow to end the run itself
+    rig.fake.stop()
+    rig.advance(601)
+    node.run_once()  # the step times out while the core does not answer
+    assert rig.work(run_id)[STATUS] == "retry_wait"
+    rig.fake.start()
+    node.run_once()  # the cancel hook cancels the run of the attempt that is over
+    assert len(rig.cancels(first)) == 1
+    node.run_once()  # the run reads cancelled: the record closes, nothing is delivered
+    work = rig.work(run_id)
+    assert work[STATUS] == "retry_wait"
+    assert work[ATTEMPT] == 1
+    assert rig.deliveries(run_id) == 0
+    closed = next(r for r in rig.records() if r[AGENT_RUN_ID] == first)
+    assert closed[STATUS] == rr.TERMINAL
+    assert closed["terminal_state"] == "cancelled"
+    rig.advance(301)
+    node.run_once()  # the retry runs as attempt 2, with a run of its own
+    assert rig.work(run_id)[ATTEMPT] == 2
+    assert len(rig.book.runs) == 2
+
+
+# -- a conflict that names the run --------------------------------------------------------
+
+
+def test_a_conflict_on_the_repeat_keeps_the_run_tracked_and_cancels_it(rig) -> None:
+    node = rig.node()
+    rig.fake.post_stalls = [0.5] * 3  # the submit takes effect; every answer is lost
+    run_id = rig.start(node, timeout_s=600)
+    (agent_run,) = rig.book.runs
+    rig.advance(5)
+    doc = rig.base.get("actors", ACTOR_ID)
+    doc["params"]["checkouts"] = {next(iter(doc["params"]["checkouts"])): "/srv/repos/other"}
+    doc["updated_at"] = "2026-12-11T00:00:00Z"
+    rig.base.put("actors", doc)
+    for _ in range(4):
+        rig.advance(10)
+        node.run_once()
+    work = rig.work(run_id)
+    assert work[STATUS] == "failed"
+    assert "conflict" in work["error"]["message"]
+    assert len(rig.book.runs) == 1
+    assert len(rig.cancels(agent_run)) == 1  # the run the core holds is stopped
+    assert rig.record()[AGENT_RUN_ID] == agent_run
+    assert rig.record()[STATUS] == rr.TERMINAL
+
+
+# -- a refusal while the step waits -------------------------------------------------------
+
+
+def test_a_refused_read_fails_the_step_and_the_run_is_still_cancelled(rig, monkeypatch) -> None:
+    node = rig.node()
+    run_id = rig.start(node)
+    agent_run = rig.agent_run()
+    real = ra.BoundedControlClient.show
+
+    def denied(self, _run_id):
+        raise ra.CoreRefused(403, {"code": "denied", "message": "the caller is not allowed"})
+
+    monkeypatch.setattr(ra.BoundedControlClient, "show", denied)
+    node.run_once()
+    assert rig.work(run_id)[STATUS] == "failed"
+    assert rig.record()[STATUS] == rr.SUBMITTED  # still open: the run may be active
+    assert len(rig.cancels(agent_run)) == 1
+    monkeypatch.setattr(ra.BoundedControlClient, "show", real)
+    node.run_once()
+    node.run_once()
+    assert rig.record()[STATUS] == rr.TERMINAL
+
+
+# -- the place a stage stopped at survives a record that closed ---------------------------
+
+
+def test_the_turn_goes_on_after_a_record_that_has_left_the_list(monkeypatch) -> None:
+    ticks = iter(range(0, 100000, 8))
+    monkeypatch.setattr(hooks.time, "monotonic", lambda: float(next(ticks)))
+    records = [
+        {"id": name, "created_at": f"2026-12-11T00:00:0{n}Z"} for n, name in enumerate("abcd")
+    ]
+    hooks._stopped_at.clear()
+    first = [r["id"] for r in hooks._in_turn("deliver", HOST, records, 20.0)]
+    assert first == ["a", "b"]
+    left = [r for r in records if r["id"] != "b"]  # b was delivered and closed
+    second = [r["id"] for r in hooks._in_turn("deliver", HOST, left, 20.0)]
+    assert second == ["c", "d"]
+    hooks._stopped_at.clear()
+
+
+def test_a_record_that_got_its_run_id_meanwhile_is_not_closed_as_abandoned() -> None:
+    store = MemoryStore()
+    rec = rr.write_record(store, run_id="r", step_id="s", attempt=1, actor="a", machine=HOST)
+    rr.set_agent_run_id(store, rec["id"], "run_1")
+    got = rr.mark_terminal(store, rec["id"], hooks.ABANDONED, only_without_run=True)
+    assert got[STATUS] == rr.SUBMITTED

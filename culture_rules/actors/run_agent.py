@@ -103,6 +103,7 @@ __all__ = [
     "RunAgentActor",
     "cancel_key",
     "cancel_record",
+    "close_record",
     "deliver_record",
     "executor_key",
     "read_outcome",
@@ -256,6 +257,7 @@ class RunAgentActor:
             self._caller, path=socket_path, timeout=request_timeout
         )
         self._socket = getattr(self.client, "path", None)
+        self._others: dict[str, ControlClient] = {}
         self.tokens = tokens or RunTokenStore(state_dir or default_state_dir())
         self._clock = clock or _utcnow
 
@@ -421,6 +423,17 @@ class RunAgentActor:
                 ),
             )
         result = map_submit_error(_refusal_body(exc))
+        held = exc.detail.get("run_id")
+        if exc.code == "conflict" and isinstance(held, str) and held:
+            # the key already made a run from another request (an answer was lost, then the
+            # actor or the inputs changed). The step fails as the table says, but the record
+            # names the run, so the cancel hook stops it; closing the record here would
+            # leave it running with nothing tracking it.
+            try:
+                rr.set_agent_run_id(self._store, rec["id"], held)
+            except rr.RunRecordError:
+                return self._not_submitted(rec, result)
+            return result
         if result.outcome == FAILED:
             return self._not_submitted(rec, result)
         if exc.code in SUBMIT_BLOCKED - _KEEP_DEADLINE:
@@ -446,7 +459,16 @@ class RunAgentActor:
         socket = record.get(_SOCKET)
         if not isinstance(socket, str) or not socket or socket == self._socket:
             return self.client
-        return BoundedControlClient(self._caller, path=socket, timeout=self._timeout)
+        if socket not in self._others:
+            self._others[socket] = BoundedControlClient(
+                self._caller, path=socket, timeout=self._timeout
+            )
+        return self._others[socket]
+
+    def close_over(self, record: Mapping[str, Any]) -> bool:
+        """For a record whose step attempt is over: close it once its run is over, and
+        deliver nothing (:func:`close_record`)."""
+        return close_record(self._store, self.client_for(record), self.tokens, record)
 
     def poll(self, record: Mapping[str, Any]) -> Outcome | None:
         """:func:`read_outcome` with the record's client."""
@@ -465,9 +487,12 @@ class RunAgentActor:
 _INCOMPATIBLE = "incompatible_version"
 
 
+_REFUSED = "refused:"
+
+
 def _refused_state(code: str) -> str:
     """A record's final state, or a cancel's answer, for a refusal by the core."""
-    return f"refused:{code}"
+    return f"{_REFUSED}{code}"
 
 
 def _address(input: Mapping[str, Any], config: Mapping[str, Any], name: str) -> Any:
@@ -528,7 +553,10 @@ def read_outcome(client: ControlClient, record: Mapping[str, Any]) -> Outcome | 
         result = InvocationResult.failed(f"unrecognised: {exc}", retryable=False)
     if result is None:  # the result body named an active state: read again next cycle
         return None
-    return Outcome(_with_commits(result, body), str(body.get("state")))
+    state = body.get("state")
+    return Outcome(
+        _with_commits(result, body), state if isinstance(state, str) and state else "unrecognised"
+    )
 
 
 def settle_record(store: Any, tokens: RunTokenStore, record: Mapping[str, Any], state: str) -> None:
@@ -538,8 +566,10 @@ def settle_record(store: Any, tokens: RunTokenStore, record: Mapping[str, Any], 
     if isinstance(run_id, str) and run_id:
         try:
             tokens.remove(run_id)
-        except RunTokenError:
-            log.warning("the token file of run %s could not be removed", run_id)
+        except (RunTokenError, OSError) as exc:
+            log.warning(
+                "the token file of run %s could not be removed (%s)", run_id, type(exc).__name__
+            )
 
 
 def deliver_record(
@@ -565,8 +595,29 @@ def deliver_record(
     changed = completions.deliver(
         store, executor, executor_key(record), outcome.result, attempt=record["attempt"]
     )
-    settle_record(store, tokens, record, outcome.state)
+    if not outcome.state.startswith(_REFUSED) or outcome.state == _refused_state("not_found"):
+        settle_record(store, tokens, record, outcome.state)
+    # Any other refusal of the read (denied, incompatible_version, ...) fails the step but
+    # says nothing about the run, which may still be active: the record stays open, the
+    # cancel hook asks the core to cancel it (the step's attempt is over now), and
+    # :func:`close_record` closes it next cycle. ``not_found`` means the run is gone.
     return changed
+
+
+def close_record(
+    store: Any, client: ControlClient, tokens: RunTokenStore, record: Mapping[str, Any]
+) -> bool:
+    """Close a record whose step attempt is over, once its run is over; True iff closed.
+
+    Nothing is delivered: the attempt ended some other way (it timed out, the step failed
+    or was cancelled, a newer attempt runs), and a late result, above all the ``cancelled``
+    of the node's own cancel, must not finish the step or use up its retries.
+    """
+    outcome = read_outcome(client, record)
+    if outcome is None:
+        return False
+    settle_record(store, tokens, record, outcome.state)
+    return True
 
 
 def cancel_record(

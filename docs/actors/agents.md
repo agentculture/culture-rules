@@ -256,7 +256,7 @@ Every other end **fails the step**:
 |---|---|---|
 | `failed` | fails | yes |
 | `timed_out` | fails | yes |
-| `cancelled` | fails | no (stopped on purpose) |
+| `cancelled` | fails | no (stopped on purpose). The node's own cancel of a run whose step attempt is already over is not delivered at all: it never uses up a retry |
 | `unanswered` | fails | no (the operator's time to answer passed) |
 | `unknown` | fails, "its outcome is not assumed" | only with `config.idempotent: true` |
 | `succeeded` with no commit and `require_commit` | fails `no_commit` | no |
@@ -296,9 +296,11 @@ While the step waits (the node reads the run each cycle):
 
 | What happened | The step |
 |---|---|
-| the core does not answer, or answers with something that is not the contract's | **nothing changes**; no state is invented; it asks again next cycle |
+| the core does not answer, or its answer cannot be read at all | **nothing changes**; no state is invented; it asks again next cycle |
+| a result that can be read but has a state or `commits` outside the contract | fails as `unrecognised`, not retried |
 | `limit_reached`, `admission_held`, `unavailable` | nothing changes |
-| `not_found` (the run's directory was removed) and any other refusal | fails, not retried |
+| `not_found` (the run's directory was removed) and any other refusal | fails, not retried. After another refusal the node still asks the core to cancel the run, which may be active |
+| the step's attempt ended some other way (it timed out, a newer attempt runs) | the run's late result is not delivered; the node cancels the run and closes its record |
 
 A step that waits past its own deadline times out by the engine's rules, as any
 step does.
@@ -379,8 +381,15 @@ Limits an operator must know:
   step, not retried. If the core did create a run, it is not tracked and ends
   by its own deadline.
 - With a core that is **slow to answer**, each of the two stages (read and
-  deliver; cancel) stops after 20 seconds in a cycle; the records it did not
-  reach come first in the next cycle.
+  deliver; cancel) starts no further record after 20 seconds in a cycle and
+  goes on from there in the next. The record in hand is finished first, so a
+  stage can run longer by one record's requests (up to about 45 seconds).
+- A repeated submit the core answers with **`conflict`** (its answer was lost
+  and the actor or the inputs changed since) fails the step, not retried; the
+  node then cancels the run the core holds under the key.
+- A step that stays **blocked until the run deadline it first sent has passed**
+  (the core down for about the step's timeout less a minute) fails, not
+  retried: the repeat must send the identical request and that deadline is over.
 - A record whose **actor was deleted, disabled or pinned elsewhere** is left
   alone: its step ends by its own deadline and its run by the run's.
 - A record with **no run id** whose attempt is over (the submit never answered)
