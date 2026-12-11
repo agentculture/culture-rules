@@ -9,7 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- The agent run guide (`docs/actors/agents.md`) and its operations page say what a live test of them found missing: the two values of `agent_run.terminal_state` that are not a run's state (`not_submitted`, `abandoned`) and what a blocked step shows; an agent step in a `for_each` loop (the item arrives as an input named `item`, in the JSON block after the instruction); the allow-list's `repo` is the exact directory of the checkout; and one more limit, not to edit an actor's machine or `socket_path` while one of its steps is blocked. No code change
+- The agent run guide (`docs/actors/agents.md`) and its operations page say what a live test of them found missing: the values of `agent_run.terminal_state` that are not a run's state (`not_submitted`, `abandoned`, `refused:<code>`, `unrecognised`) and what a blocked step shows; an agent step in a `for_each` loop (the item arrives as an input named `item`, in the JSON block after the instruction); the allow-list's `repo` is the exact directory of the checkout; and one more limit, not to edit an actor's machine or `socket_path` while one of its steps is blocked. No code change
 
 ## [0.49.0] - 2026-12-10
 

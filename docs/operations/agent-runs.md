@@ -92,8 +92,10 @@ not something this feature changes.
 - A run's reads and its cancel go to the control socket its submit went to,
   also after the actor's `socket_path` was edited.
 - Do not edit an actor's machine or `socket_path` while one of its steps is
-  blocked before its submit was answered: the repeat can go to another core,
-  and no node then reads or cancels that run (it ends by its own deadline).
+  blocked before its submit was answered. After a move to another machine the
+  repeat's run is read and cancelled by no node; after a socket edit a run the
+  first submit may have made on the old core is not tracked. Either ends by its
+  own deadline.
 - A step needs at least 60 seconds left to submit; the run's deadline is the
   step's less 60 seconds.
 - Nothing fetches a commit into the checkout.
