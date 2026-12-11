@@ -724,6 +724,39 @@
   font-weight: 500;
 }
 
+/*
+ * The culture-agents run a step waits on: its id, selectable whole, and the record's state.
+ * Line heights are fixed so the layout's AGENT_RUN_ROW (layout.ts) holds a 50-character id
+ * wrapped over up to four lines.
+ */
+.wf-card__agent {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 4px 14px 0;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--ink-soft);
+}
+
+.wf-card__agent dd {
+  margin: 0;
+}
+
+.wf-card__agent-label {
+  font-weight: 600;
+}
+
+.wf-card__agent-id {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  user-select: all;
+  cursor: text;
+}
+
 .wf-card.is-run-succeeded {
   box-shadow:
     0 0 0 3px var(--wf-ok),

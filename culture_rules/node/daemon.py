@@ -55,9 +55,10 @@ A :class:`Node` on host ``H`` does, every cycle (:meth:`Node.run_once`):
    asks each bridge this node can reach (an actor on this machine, or on none) to cancel
    the jobs whose step attempt is over (:func:`~culture_rules.actors.agent.cancel_orphans`,
    d21 phase 2), so an orphaned agent session never holds a bridge's seat, and cancels the
-   culture-agents run of each of this machine's records whose step attempt is over, for an
-   actor pinned to this machine (:func:`~culture_rules.actors.run_agent_hooks.cancel_ended_runs`;
-   run ids from those records only), then sweeps token files nothing else removes;
+   culture-agents run of each of this machine's records whose step attempt is over, for a
+   pinned actor wherever it is pinned now
+   (:func:`~culture_rules.actors.run_agent_hooks.cancel_ended_runs`; run ids from those
+   records only), then sweeps token files nothing else removes;
 7. **report** - optional: posts finished runs this node started through
    :meth:`~culture_rules.engine.reports.RunReporter.observe`.
 
@@ -542,14 +543,20 @@ class Node:
         run_agent_hooks.sweep_token_files(
             self._store,
             run_agent_hooks.token_stores(self._run_agent_adapter, (a.get("id") for a in actors)),
+            self.host,
         )
 
     def _run_agent_adapter(self, actor_id: Any) -> Any:
-        """The culture-agents run actor of ``actor_id`` when this node may act for it: a
-        stored actor pinned to this very machine (its run tokens are on this machine; an
-        unpinned one is never served), else ``None``."""
+        """The culture-agents run actor of ``actor_id`` for this machine's run records: a
+        stored, pinned actor (an unpinned one is never served), else ``None``.
+
+        The hooks read only records whose ``machine`` is this one, so the run's token file
+        and its socket are this machine's. An actor pinned to another machine since an
+        attempt was sent is still served for those records, so this node delivers, cancels
+        or closes them; the actor's new attempts run on its new machine with records of their
+        own. Token files are swept only for actors pinned here (``_cancel_agent_runs``)."""
         doc = self._store.get(ACTORS_COLLECTION, actor_id) if isinstance(actor_id, str) else None
-        if not doc or doc.get("deleted_at") or doc.get(_MACHINE) != self.host:
+        if not doc or doc.get("deleted_at") or not doc.get(_MACHINE):
             return None
         try:
             limited = self.router.limited(actor_id)

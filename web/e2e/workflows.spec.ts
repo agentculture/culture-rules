@@ -3,7 +3,13 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 import { mockApi } from "./fixtures/api";
 import { withView } from "./fixtures/view";
 import { mockWorkflowsApi } from "./fixtures/workflows";
-import { IMPORT_FILE_NAME, IMPORT_FILE_TEXT, SUMMARIZE_DOCUMENT_DESCRIBED } from "../src/workflows/fixture";
+import {
+  AGENT_RUN_ID,
+  LONG_AGENT_RUN_IDS,
+  IMPORT_FILE_NAME,
+  IMPORT_FILE_TEXT,
+  SUMMARIZE_DOCUMENT_DESCRIBED,
+} from "../src/workflows/fixture";
 
 /** Where the Workflows screenshot lands, for review against the 'Chosen — Workflows' board. */
 const SCREENSHOT = process.env.WORKFLOWS_SCREENSHOT ?? "test-results/workflows.png";
@@ -250,6 +256,40 @@ test.describe("Workflows tab", () => {
     expect(state.workflows.run).toEqual({ id: "run-7", status: "failed" });
     // `animations: "disabled"` fast-forwards the lit edges' transition to its end state.
     await page.screenshot({ path: SCREENSHOT.replace(/\.png$/, "-run.png"), fullPage: true, animations: "disabled" });
+  });
+
+  test("a step waiting on a culture-agents run shows its run id; one not named yet says so", async ({ page }) => {
+    const calls = await open(page, "/workflows?id=summarize-document&run=run-10");
+    expect(calls.some((c) => c.path === "/api/runs/run-10")).toBe(true);
+    const runId = (card: Locator) => card.locator("code.wf-card__agent-id");
+    const review = step(page, "Review");
+    await expect(review).toContainText("waiting on thor");
+    await expect(runId(review)).toHaveText(AGENT_RUN_ID);
+    await expect(review.locator(".wf-card__agent-state")).toHaveText("submitted");
+    // The visible label is the list's term and the id its value; nothing renames the id, so
+    // the accessibility tree reads the id itself.
+    await expect(review.locator("dl.wf-card__agent > dt")).toHaveText("agent run");
+    await expect(review.locator("dl.wf-card__agent > dd > code")).toHaveText(AGENT_RUN_ID);
+    await expect(runId(review)).not.toHaveAttribute("aria-label");
+    await expect(review).toMatchAriaSnapshot(`- code: ${AGENT_RUN_ID}`);
+    const decide = step(page, "Decide");
+    await expect(decide.locator(".wf-card__agent")).toContainText("submitting, no run id yet");
+    await expect(runId(decide)).toHaveCount(0);
+    // The id is selectable whole, as text (user-select: all), to paste into `agents runs show`.
+    await expect(runId(review)).toHaveCSS("user-select", "all");
+    // Two cards in one column, each with a long id wrapped: the upper never covers the lower.
+    const fetch = step(page, "Fetch text");
+    const check = step(page, "Check text");
+    await expect(runId(fetch)).toHaveText(LONG_AGENT_RUN_IDS["fetch-text"]);
+    await expect(runId(check)).toHaveText(LONG_AGENT_RUN_IDS["check-text"]);
+    const boxes = await Promise.all([fetch.boundingBox(), check.boundingBox()]);
+    const [upper, lower] = boxes.map((b) => b ?? { x: 0, y: 0, width: 0, height: 0 }).sort((a, b) => a.y - b.y);
+    expect(boxes.every((b) => b !== null)).toBe(true);
+    expect(Math.abs(upper.x - lower.x)).toBeLessThan(1); // one column
+    expect(upper.y + upper.height).toBeLessThanOrEqual(lower.y);
+    const results = await new AxeBuilder({ page }).analyze();
+    const bad = results.violations.filter((v) => v.impact === "serious" || v.impact === "critical");
+    expect(bad.map((v) => `${v.id} — ${v.help}`)).toEqual([]);
   });
 
   test("keyboard: a step is reachable, Enter selects it, its toolbar is operable", async ({ page }) => {

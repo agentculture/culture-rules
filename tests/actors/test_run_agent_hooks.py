@@ -116,16 +116,20 @@ def test_a_node_on_another_machine_leaves_the_run_alone(rig, node) -> None:
     assert rig.work(run_id)[STATUS] == SUCCEEDED
 
 
-def test_an_actor_pinned_elsewhere_is_left_alone_even_on_its_records_machine(rig, node) -> None:
+def test_an_actor_pinned_elsewhere_since_is_still_served_on_its_records_machine(rig, node) -> None:
+    # the record's machine holds the run's token file and socket: its node delivers the run
+    # even after the actor moved (before 0.50.0 the record was left alone)
     run_id = rig.start(node)
     agent_run = rig.agent_run()
     rig.book.finish(agent_run, SUCCEEDED, commits=[COMMIT])
     rig.put_actor(machine_name=OTHER_HOST)
-    shows = rig.shows(agent_run)
-    assert node._run_agent_adapter(ACTOR_ID) is None
-    node.run_once()
-    assert rig.shows(agent_run) == shows
+    assert node._run_agent_adapter(ACTOR_ID) is not None
+    elsewhere = rig.node(OTHER_HOST)
+    elsewhere.run_once()  # the new machine's node never reads the old machine's records
     assert rig.work(run_id)[STATUS] == WAITING
+    node.run_once()
+    assert rig.work(run_id)[STATUS] == SUCCEEDED
+    assert rig.record()["terminal_state"] == SUCCEEDED
 
 
 def test_an_unpinned_actor_is_not_served_by_the_hooks(rig, node) -> None:
@@ -339,9 +343,9 @@ def test_no_file_is_swept_while_a_record_waits_for_its_run_id(rig, node) -> None
         rig.base, run_id=run_id, step_id="work", attempt=1, actor=ACTOR_ID, machine=HOST
     )
     old = _orphan(rig, "thor-culture-agents.run.ORPHAN", hooks.TOKEN_SWEEP_GRACE_S + 60)
-    assert hooks.sweep_token_files(rig.base, [rig.tokens]) == 0
+    assert hooks.sweep_token_files(rig.base, [rig.tokens], HOST) == 0
     assert os.path.exists(old)
 
 
 def test_a_missing_token_directory_sweeps_nothing(rig) -> None:
-    assert hooks.sweep_token_files(rig.base, [rig.tokens]) == 0
+    assert hooks.sweep_token_files(rig.base, [rig.tokens], HOST) == 0

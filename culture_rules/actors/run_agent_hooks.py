@@ -16,13 +16,17 @@ Beside the bridge's hooks (:func:`~culture_rules.actors.agent.redeliver_bridge` 
   its kept token, or, when no usable token is kept, as the socket's owner without it (c5).
   Then :func:`sweep_token_files` removes token files nothing else will.
 
-Both act only for an actor this node may act for, which ``adapters(actor_id)`` answers: the
-node passes a function that answers the actor's :class:`~culture_rules.actors.run_agent.
-RunAgentActor` only for a stored actor pinned to the node's own machine (h9), and ``None``
-otherwise. The cancel hook takes run ids from this node's records and from nowhere else: as
-the socket's owner it could cancel any run on the core, so a run another caller started
-beside it is never named (c33). Neither hook steers, answers or supervises a run, and a stop
-of the node leaves a run running (c6): there is no steer or answer call to make.
+Both read only this machine's records (the record's ``machine`` is where its attempt was
+sent, so its token file and socket are here) and act only for an actor ``adapters(actor_id)``
+answers: the node passes a function that answers the actor's
+:class:`~culture_rules.actors.run_agent.RunAgentActor` for a stored, pinned actor, wherever it
+is pinned now (h9), and ``None`` otherwise. An actor pinned to another machine after an attempt
+was sent leaves that attempt's record to this machine's node, which delivers, cancels or
+closes it; its new attempts run on the new machine. The cancel hook takes run ids from this
+node's records and from nowhere else: as the socket's owner it could cancel any run on the
+core, so a run another caller started beside it is never named (c33). Neither hook steers,
+answers or supervises a run, and a stop of the node leaves a run running (c6): there is no
+steer or answer call to make.
 
 A core that does not answer changes nothing (no state is invented) and a store that does not
 answer fails the stage, which the node records and retries next cycle. A failure for one
@@ -30,12 +34,13 @@ record is logged (never with a token) and the other records go on.
 
 Limits an operator must know:
 
-* A record whose actor was deleted, disabled or pinned elsewhere is left alone; its step ends
-  by its own deadline and its run by the run's deadline.
+* A record whose actor was deleted, disabled or unpinned is left alone; its step ends by its
+  own deadline and its run by the run's deadline.
 * The core is asked to cancel one run at most :data:`CANCEL_ATTEMPTS` times; a core down for
   longer leaves the run to end by its own deadline (the step's less the margin).
 * A record with no run id whose attempt is over (its submit never answered) is closed as
-  :data:`ABANDONED`: its run, if the core made one, is not known and ends by its deadline.
+  :data:`~culture_rules.actors.run_agent.ABANDONED`: its run, if the core made one, is not
+  known and ends by its deadline.
 
 Standard library only.
 """
@@ -52,7 +57,7 @@ from typing import Any
 
 from culture_rules.actors import run_records as rr
 from culture_rules.actors.agents_client import BadAnswer, CoreRefused, CoreUnavailable
-from culture_rules.actors.run_agent import SENT, SENT_WITHOUT_TOKEN, RunAgentActor
+from culture_rules.actors.run_agent import ABANDONED, SENT, SENT_WITHOUT_TOKEN, RunAgentActor
 from culture_rules.actors.run_tokens import RunTokenError, RunTokenStore
 from culture_rules.store.port import StoreError
 
@@ -73,8 +78,6 @@ log = logging.getLogger(__name__)
 
 CANCEL_ATTEMPTS = 5
 """How many times the cancel hook asks the core to cancel one run (as the bridge's hook)."""
-ABANDONED = "abandoned"
-"""The terminal state of a record with no run id whose step attempt is over."""
 TOKEN_SWEEP_GRACE_S = 3600.0
 """A token file younger than this is never swept: another node process sharing the token
 directory may have saved it a moment before writing its run id on the record."""
@@ -325,21 +328,26 @@ def _open_records(store: Any) -> list[Mapping[str, Any]]:
 def sweep_token_files(
     store: Any,
     token_stores: Iterable[RunTokenStore],
+    machine: str,
     *,
     grace_s: float = TOKEN_SWEEP_GRACE_S,
     now: Callable[[], float] = time.time,
 ) -> int:
-    """Remove token files no open record names, older than ``grace_s``; answer how many.
+    """Remove token files no open record names, older than ``grace_s``, from the token
+    directories of ``machine``; answer how many.
 
     Such a file belongs to a run whose record is terminal (its removal failed then) or to a
     record that never got the run id; a left-over temporary file of a save is one too.
-    Nothing is removed while any open record has no run id yet: its submit may have kept a
-    token the record does not name yet (the step's repeat sets it).
+    Nothing is removed while an open record *of this machine* has no run id yet: its submit
+    may have kept a token the record does not name yet (the step's repeat sets it). A token
+    file is saved only by a submit made on the record's own machine (a repeat on another
+    machine submits nothing), so another machine's open record never holds this machine's
+    sweep back; a run id any open record names is still never swept.
     """
     records = _open_records(store)
-    if any(not r.get(_AGENT_RUN_ID) for r in records):
+    if any(r.get("machine") == machine and not r.get(_AGENT_RUN_ID) for r in records):
         return 0
-    named = {r[_AGENT_RUN_ID] for r in records}
+    named = {r[_AGENT_RUN_ID] for r in records if r.get(_AGENT_RUN_ID)}
     cutoff = now() - grace_s
     directories = {Path(t.directory) for t in token_stores}
     return sum(_sweep_directory(d, named, cutoff) for d in directories)

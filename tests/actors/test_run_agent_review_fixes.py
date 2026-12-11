@@ -2,8 +2,9 @@
 
 Each test names the failure it guards: a second run after a store error, a blocked step's
 record closed too early, a run's reads and cancel sent to an edited socket, an outage before
-any submit, an unreadable token file, a result whose commits are not commit ids, one bad
-actor document stopping the node's stages, and a slow core holding a node cycle.
+any submit (which keeps the attempt's first deadline since 0.50.0), an unreadable token file,
+a result whose commits are not commit ids, one bad actor document stopping the node's stages,
+and a slow core holding a node cycle.
 """
 
 from __future__ import annotations
@@ -127,12 +128,17 @@ def test_a_runs_reads_and_cancel_go_to_the_socket_its_submit_went_to(rig) -> Non
 # -- an outage before any submit was sent -------------------------------------------------
 
 
-def test_an_outage_before_the_submit_keeps_no_deadline(rig) -> None:
+def test_an_outage_before_the_submit_keeps_the_first_deadline_and_reached_nothing(rig) -> None:
     node = rig.node()
     rig.fake.stop()
     rig.start(node)
     assert rig.book.runs == {}
-    assert rig.record()["deadline"] is None  # the repeat may send a new one
+    record = rig.record()
+    # the attempt keeps its first deadline (it ends when that passes, then a new attempt
+    # submits) and the record says no try reached the core, so that end is retryable
+    assert record["deadline"] is not None
+    assert record["submit_may_have_reached"] is False
+    assert record["submit_last_try"] == "unreachable"
 
 
 # -- an unreadable token file -------------------------------------------------------------

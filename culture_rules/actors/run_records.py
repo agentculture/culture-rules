@@ -90,11 +90,14 @@ def write_record(
     attempt: int,
     actor: str,
     machine: str,
+    socket: str | None = None,
 ) -> dict[str, Any]:
     """Write the record for one step attempt, before the submit; return it.
 
     Idempotent: a repeat for the same attempt returns the stored record unchanged (including
-    a run id already set), so a retry after a crash never forgets a submitted run.
+    a run id already set), so a retry after a crash never forgets a submitted run. The first
+    write fixes the attempt's ``machine`` and control ``socket``: every later try of the
+    attempt is judged against them, whatever the actor's document says by then.
     """
     for name, value in (
         ("run_id", run_id),
@@ -114,6 +117,7 @@ def write_record(
         "attempt": attempt,
         "actor": actor,
         "machine": machine,
+        "socket": socket,
         "agent_run_id": None,
         "status": SUBMITTING,
         "terminal_state": None,

@@ -167,6 +167,85 @@ export const RUN_7: RunDoc = {
   ],
 };
 
+/** The run-agent actor run-10's agent runs went through. */
+const RUNS_AGENT = "runs-agent";
+
+/** The culture-agents run id run-10's Review step waits on. */
+export const AGENT_RUN_ID = "thor-culture-agents.run.01JDQ5V7M2K8X9Y0Z1A2B3C000";
+
+/**
+ * The 50-character run ids (the longest the core's `<agent>.run.<ULID>` ids reach here, with
+ * wide glyphs) of run-10's Fetch text and Check text, which share a column on the canvas.
+ */
+export const LONG_AGENT_RUN_IDS = {
+  "fetch-text": "spark2-culture-agents.run.01JDQ5WWMMWW9Y0Z1A2B3C4D",
+  "check-text": "spark2-culture-agents.run.01JDQ5MMWWMM9Y0Z1A2B3C4E",
+} as const;
+
+const finishedOn = (step: keyof typeof LONG_AGENT_RUN_IDS, host: string) => ({
+  key: step,
+  def: step,
+  status: "succeeded",
+  attempt: 1,
+  host,
+  agent_run: {
+    agent_run_id: LONG_AGENT_RUN_IDS[step],
+    status: "terminal",
+    terminal_state: "succeeded",
+    machine: host,
+    actor: RUNS_AGENT,
+    attempt: 1,
+  },
+});
+
+/**
+ * run-10 (`GET /runs/run-10`): Review waits on a culture-agents run the core named; Decide's
+ * submit has no answer yet, so its record has no run id (server/run_view.py's `agent_run`);
+ * Fetch text and Check text, stacked in one column, each finished a run with a long id.
+ */
+export const AGENT_RUN: RunDoc = {
+  id: "run-10",
+  status: "running",
+  rule: { id: SUMMARY_RULE_ID },
+  workflow: { id: SUMMARIZE_DOCUMENT_ID, version: 3 },
+  created_at: "2026-10-03T12:10:00Z",
+  finished_at: null,
+  steps: [
+    finishedOn("fetch-text", "spark"),
+    finishedOn("check-text", "spark2"),
+    {
+      key: "review",
+      def: "review",
+      status: "waiting",
+      attempt: 1,
+      host: "thor",
+      agent_run: {
+        agent_run_id: AGENT_RUN_ID,
+        status: "submitted",
+        terminal_state: null,
+        machine: "thor",
+        actor: RUNS_AGENT,
+        attempt: 1,
+      },
+    },
+    {
+      key: "decide",
+      def: "decide",
+      status: "blocked",
+      attempt: 1,
+      host: "spark",
+      agent_run: {
+        agent_run_id: null,
+        status: "submitting",
+        terminal_state: null,
+        machine: "spark",
+        actor: RUNS_AGENT,
+        attempt: 1,
+      },
+    },
+  ],
+};
+
 /** A started run (`POST /runs`): pending everywhere. */
 export const STARTED_RUN: RunDoc = {
   id: "run-8",

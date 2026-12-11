@@ -178,6 +178,7 @@ class Rig:
         timeout_s: float = 3600,
         retry: Any = None,
         run_id: str | None = None,
+        config: dict[str, Any] | None = None,
     ) -> str:
         """Start src -> work (the new actor, placed by actor), with no cycle; the run id."""
         addr = tuple(port(n, "string") for n in PR)
@@ -189,6 +190,7 @@ class Rig:
             outputs=outs,
             timeout_s=timeout_s,
             retry=retry,
+            config=config,
             placement=Placement(actor=ACTOR_ID),
         )
         src = step(SRC, "code", outputs=addr)

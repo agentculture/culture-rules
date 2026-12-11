@@ -18,7 +18,7 @@
 import { Handle, Position, type NodeProps, type Node } from "@xyflow/react";
 import type { Port, Step } from "../api/workflows";
 import { machineStyle, Switch } from "../culture-design/stages";
-import type { StepRun } from "./model";
+import { agentRunLabel, agentRunWords, type AgentRun, type StepRun } from "./model";
 
 export interface StepNodeData extends Record<string, unknown> {
   step: Step;
@@ -75,6 +75,29 @@ function RunBadge({ run }: Readonly<{ run: StepRun }>) {
       <span>{words}</span>
       {run.attempt > 1 ? <span className="wf-card__attempt">· try {run.attempt}</span> : null}
     </div>
+  );
+}
+
+/**
+ * The culture-agents run a step waits on: its run id as plain monospace text an operator
+ * selects whole (to watch or cancel it with the `agents` CLI), and the record's state. While
+ * the submit has no answer that names the run, it says so plainly instead of an id. A loop's
+ * card shows its latest iteration's run and how many there were ("agent run 3 of 3").
+ *
+ * A description list ties the visible label to the id and the state, so a screen reader
+ * reads the label as the term and the id itself as its value (no `aria-label` hides it).
+ */
+function AgentRunLine({ agent }: Readonly<{ agent: AgentRun }>) {
+  return (
+    <dl className="wf-card__agent" data-agent-run-status={agent.status}>
+      <dt className="wf-card__agent-label">{agentRunLabel(agent)}</dt>
+      {agent.runId === null ? null : (
+        <dd className="wf-card__agent-value">
+          <code className="wf-card__agent-id nodrag nopan">{agent.runId}</code>
+        </dd>
+      )}
+      <dd className="wf-card__agent-state">{agentRunWords(agent)}</dd>
+    </dl>
   );
 }
 
@@ -177,6 +200,7 @@ export function StepNode({ id, data, selected }: NodeProps<StepNodeType>) {
           {subtitle ? <span className="wf-card__sub">{subtitle}</span> : null}
         </div>
         {run ? <RunBadge run={run} /> : null}
+        {run?.agentRun ? <AgentRunLine agent={run.agentRun} /> : null}
         {expanded ? (
           <div className="wf-card__ports">
             {(step.inputs ?? []).map((p) => (

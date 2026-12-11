@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Port, WorkflowDef } from "../api/workflows";
 import {
+  AGENT_RUN_ROW,
   CANVAS_TOP,
   canvasBounds,
   canvasHeight,
@@ -100,5 +101,63 @@ describe("in and out columns", () => {
   });
   it("the column fallback does the same", () => {
     expectEndsApart(columnLayout(ENDS));
+  });
+});
+
+/** Two steps in one column (both read the workflow's input), each waiting on an agent run. */
+const STACKED: WorkflowDef = {
+  id: "stacked",
+  name: "Stacked",
+  inputs: [{ name: "a", type: "string" }],
+  steps: [
+    { id: "upper", kind: "actor_task", inputs: ports(1, "i") },
+    { id: "lower", kind: "actor_task", inputs: ports(1, "i") },
+  ],
+  edges: [
+    { source: "inputs", source_port: "a", target: "upper", target_port: "i1" },
+    { source: "inputs", source_port: "a", target: "lower", target_port: "i1" },
+  ],
+  outputs: [],
+};
+
+/** The agent run line's own CSS (workflows.css `.wf-card__agent`), in px. */
+const LINE = { margin: 4, label: 18, gap: 2, idLine: 16, stateLine: 18 };
+/** The card's 190px less its 14px side margins; a 12px monospace glyph is at most 7.2px wide. */
+const ID_CHARS_PER_LINE = Math.floor((190 - 2 * 14) / 7.2);
+
+describe("room for a culture-agents run line", () => {
+  it("holds a 50-character run id wrapped, and a state over two lines", () => {
+    const idLines = Math.ceil(50 / ID_CHARS_PER_LINE);
+    expect(idLines).toBeLessThanOrEqual(4);
+    const tallest = LINE.margin + LINE.label + LINE.gap + 4 * LINE.idLine + LINE.gap + 2 * LINE.stateLine;
+    expect(AGENT_RUN_ROW).toBeGreaterThanOrEqual(tallest);
+    expect(compactHeight(false, true) - compactHeight()).toBe(AGENT_RUN_ROW);
+    expect(cardHeight(2, false, true) - cardHeight(2)).toBe(AGENT_RUN_ROW);
+    expect(compactHeight(true, true)).toBe(compactHeight(true)); // io cards never show one
+  });
+
+  it("only the cards that show one are taller", () => {
+    const heights = nodeHeights(STACKED, {}, null, new Set(["upper"]));
+    expect(heights.upper).toBe(compactHeight(false, true));
+    expect(heights.lower).toBe(compactHeight());
+  });
+
+  const overlap = (positions: Positions, heights: Record<string, number>) => {
+    const [a, b] = [positions.upper, positions.lower].sort((p, q) => p.y - q.y);
+    const top = a === positions.upper ? "upper" : "lower";
+    return a.x === b.x && a.y + heights[top] > b.y;
+  };
+
+  it("the column layout stacks a card with an agent run line clear of the next", () => {
+    const runs = new Set(["upper", "lower"]);
+    const positions = columnLayout(STACKED, runs);
+    expect(positions.upper.x).toBe(positions.lower.x);
+    expect(overlap(positions, nodeHeights(STACKED, {}, null, runs))).toBe(false);
+  });
+
+  it("elk stacks a card with an agent run line clear of the next", async () => {
+    const runs = new Set(["upper", "lower"]);
+    const positions = await elkLayout(STACKED, runs);
+    expect(overlap(positions, nodeHeights(STACKED, {}, null, runs))).toBe(false);
   });
 });
